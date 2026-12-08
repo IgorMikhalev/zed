@@ -26,6 +26,7 @@ use x11rb::{
     connection::{Connection, RequestConnection},
     cursor,
     errors::ConnectionError,
+    protocol::present::ConnectionExt as _,
     protocol::randr::ConnectionExt as _,
     protocol::xinput::ConnectionExt,
     protocol::xkb::ConnectionExt as _,
@@ -33,7 +34,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, present, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -81,9 +82,18 @@ pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
+/// On a powered-off output Xorg completes Present requests from a 1 Hz fallback
+/// clock, so the watchdog must stay well above one second to avoid misfiring.
+const PRESENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MIN_BLOCKED_ACQUIRE_THRESHOLD: Duration = Duration::from_millis(2);
+const DEFAULT_BLOCKED_ACQUIRE_THRESHOLD: Duration = Duration::from_millis(8);
+const MIN_VBLANK_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_VBLANK_INTERVAL: Duration = Duration::from_millis(50);
+
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
-    refresh_state: Option<RefreshState>,
+    pacer: PresentPacer,
+    watchdog_token: Option<RegistrationToken>,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -113,14 +123,151 @@ impl Deref for WindowRef {
     }
 }
 
-enum RefreshState {
-    Hidden {
-        refresh_rate: Duration,
-    },
-    PeriodicRefresh {
-        refresh_rate: Duration,
-        event_loop_token: RegistrationToken,
-    },
+#[derive(Debug, PartialEq, Eq)]
+enum PresentNotifyAction {
+    Ignore,
+    Park,
+    Refresh { next_serial: u32 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogAction {
+    Stop,
+    Wait(Duration),
+    Rearm { next_serial: u32 },
+}
+
+/// Demand-driven vblank pacer backed by `PresentNotifyMSC`.
+///
+/// The next `NotifyMSC` is armed before running the frame callback so CPU
+/// layout and painting can overlap the full refresh interval. When no follow-up
+/// frame is requested, the window parks until `schedule_frame` wakes it.
+struct PresentPacer {
+    next_serial: u32,
+    pending_notify: Option<(u32, Instant)>,
+    frame_scheduled: bool,
+    last_notify_at: Option<Instant>,
+    vblank_interval: Option<Duration>,
+}
+
+impl PresentPacer {
+    fn new() -> Self {
+        Self {
+            next_serial: 1,
+            pending_notify: None,
+            frame_scheduled: true,
+            last_notify_at: None,
+            vblank_interval: None,
+        }
+    }
+
+    fn allocate_serial(&mut self) -> u32 {
+        let serial = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1);
+        serial
+    }
+
+    fn arm(&mut self, now: Instant) -> u32 {
+        let serial = self.allocate_serial();
+        self.pending_notify = Some((serial, now));
+        serial
+    }
+
+    fn on_visible(&mut self, now: Instant) -> Option<u32> {
+        self.frame_scheduled = true;
+        if self.pending_notify.is_none() {
+            Some(self.arm(now))
+        } else {
+            None
+        }
+    }
+
+    fn on_hidden(&mut self) {
+        self.pending_notify = None;
+        self.last_notify_at = None;
+    }
+
+    fn schedule_frame(&mut self, is_visible: bool, now: Instant) -> Option<u32> {
+        self.frame_scheduled = true;
+        if is_visible && self.pending_notify.is_none() {
+            Some(self.arm(now))
+        } else {
+            None
+        }
+    }
+
+    fn on_notify(&mut self, serial: u32, is_visible: bool, now: Instant) -> PresentNotifyAction {
+        let Some((pending_serial, _)) = self.pending_notify else {
+            return PresentNotifyAction::Ignore;
+        };
+        if !is_visible || pending_serial != serial {
+            return PresentNotifyAction::Ignore;
+        }
+        if let Some(previous) = self.last_notify_at {
+            let interval = now.saturating_duration_since(previous);
+            if (MIN_VBLANK_INTERVAL..=MAX_VBLANK_INTERVAL).contains(&interval) {
+                self.vblank_interval = Some(interval);
+            }
+        }
+        self.pending_notify = None;
+        if !self.frame_scheduled {
+            self.last_notify_at = None;
+            return PresentNotifyAction::Park;
+        }
+        self.last_notify_at = Some(now);
+        self.frame_scheduled = false;
+        let next_serial = self.arm(now);
+        PresentNotifyAction::Refresh { next_serial }
+    }
+
+    fn blocked_acquire_threshold(&self) -> Duration {
+        self.vblank_interval
+            .map_or(DEFAULT_BLOCKED_ACQUIRE_THRESHOLD, |interval| {
+                (interval / 2).max(MIN_BLOCKED_ACQUIRE_THRESHOLD)
+            })
+    }
+
+    /// Invalidates any pre-armed `NotifyMSC` that may have fired while
+    /// `get_current_texture` was blocked waiting on a vblank, and arms a fresh
+    /// notification for the next vblank so the swapchain backlog drains by one
+    /// frame instead of staying permanently one vblank out of phase.
+    fn on_frame_acquired(
+        &mut self,
+        acquire_duration: Duration,
+        is_visible: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        if acquire_duration < self.blocked_acquire_threshold() {
+            return None;
+        }
+        self.pending_notify?;
+        self.pending_notify = None;
+        self.last_notify_at = None;
+        if is_visible && self.frame_scheduled {
+            Some(self.arm(now))
+        } else {
+            None
+        }
+    }
+
+    fn on_watchdog(&mut self, is_visible: bool, now: Instant) -> WatchdogAction {
+        if !is_visible {
+            return WatchdogAction::Stop;
+        }
+        let Some((_, pending_since)) = self.pending_notify else {
+            return WatchdogAction::Stop;
+        };
+        let elapsed = now.saturating_duration_since(pending_since);
+        if elapsed < PRESENT_NOTIFY_TIMEOUT {
+            return WatchdogAction::Wait(PRESENT_NOTIFY_TIMEOUT - elapsed);
+        }
+        self.pending_notify = None;
+        if !self.frame_scheduled {
+            return WatchdogAction::Stop;
+        }
+        let next_serial = self.arm(now);
+        WatchdogAction::Rearm { next_serial }
+    }
 }
 
 #[derive(Debug)]
@@ -188,6 +335,7 @@ pub struct X11ClientState {
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
+    event_ping: calloop::ping::Ping,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -204,6 +352,10 @@ pub struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
+    /// Separate XCB connection handed to `wgpu` for Vulkan/EGL surface
+    /// presentation so the GPU driver's WSI never reads from `xcb_connection`
+    /// and steals socket readiness from calloop.
+    render_xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
@@ -257,12 +409,10 @@ impl X11ClientStatePtr {
         };
         let mut state = client.0.borrow_mut();
 
-        if let Some(window_ref) = state.windows.remove(&x_window)
-            && let Some(RefreshState::PeriodicRefresh {
-                event_loop_token, ..
-            }) = window_ref.refresh_state
+        if let Some(mut window_ref) = state.windows.remove(&x_window)
+            && let Some(token) = window_ref.watchdog_token.take()
         {
-            state.loop_handle.remove(event_loop_token);
+            state.loop_handle.remove(token);
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
@@ -274,6 +424,23 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+    }
+
+    pub fn schedule_frame(&self, x_window: xproto::Window) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        client.0.borrow_mut().schedule_frame(x_window);
+    }
+
+    pub fn on_frame_acquired(&self, x_window: xproto::Window, acquire_duration: Duration) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        client
+            .0
+            .borrow_mut()
+            .on_frame_acquired(x_window, acquire_duration);
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -345,12 +512,7 @@ impl Drop for X11Connection {
         let refresh_tokens = state
             .windows
             .values_mut()
-            .filter_map(|window| match window.refresh_state.take() {
-                Some(RefreshState::PeriodicRefresh {
-                    event_loop_token, ..
-                }) => Some(event_loop_token),
-                _ => None,
-            })
+            .filter_map(|window| window.watchdog_token.take())
             .collect::<Vec<_>>();
         for token in refresh_tokens {
             state.loop_handle.remove(token);
@@ -383,10 +545,13 @@ impl X11Connection {
             std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
         let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        let (render_xcb_connection, _) = XCBConnection::connect(Some(&display_name))
+            .with_context(|| format!("failed to open render XCB connection to {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(xinput::X11_EXTENSION_NAME)?;
+        xcb_connection.prefetch_extension_information(present::X11_EXTENSION_NAME)?;
 
         // Announce to X server that XInput up to 2.4 is supported.
         // Version 2.4 is needed for gesture events (GesturePinchBegin/Update/End).
@@ -402,11 +567,28 @@ impl X11Connection {
         );
         let supports_xinput_gestures = xinput_version.major_version > 2
             || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        anyhow::ensure!(
+            xcb_connection
+                .extension_information(present::X11_EXTENSION_NAME)
+                .map_err(handle_connection_error)?
+                .is_some(),
+            "X server does not support the Present extension"
+        );
+        let present_version = get_reply(
+            || "X11 Present QueryVersion failed",
+            xcb_connection.present_query_version(1, 0),
+        )?;
+        anyhow::ensure!(
+            present_version.major_version >= 1,
+            "X11 Present version >= 1.0 required."
+        );
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, gesture support: {}, Present version: {}.{}",
             xinput_version.major_version,
             xinput_version.minor_version,
             supports_xinput_gestures,
+            present_version.major_version,
+            present_version.minor_version,
         );
 
         let pointer_device_states =
@@ -491,6 +673,7 @@ impl X11Connection {
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
 
         let xcb_connection = Rc::new(xcb_connection);
+        let render_xcb_connection = Rc::new(render_xcb_connection);
 
         let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
@@ -499,11 +682,14 @@ impl X11Connection {
             None
         };
 
+        let (event_ping, event_ping_source) =
+            calloop::ping::make_ping().context("Failed to create X11 event ping")?;
         let background_executor = common.borrow().background_executor.clone();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                event_ping,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -525,6 +711,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                render_xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
                 x_root_index,
@@ -559,7 +746,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, background_executor, event_ping_source)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -574,6 +761,7 @@ impl X11Client {
         &self,
         handle: &LoopHandle<'static, ()>,
         background_executor: gpui::BackgroundExecutor,
+        event_ping_source: calloop::ping::PingSource,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
         let xcb_connection = self.0.borrow().xcb_connection.clone();
@@ -602,6 +790,19 @@ impl X11Client {
         self.0.borrow_mut().registrations.push(token);
 
         let token = handle
+            .insert_source(event_ping_source, {
+                let this = this.clone();
+                let xcb_connection = xcb_connection.clone();
+                move |_, _, _| {
+                    if let Some(client) = this.get_client() {
+                        client.process_x11_events(&xcb_connection).log_err();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize X11 event ping source: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
+
+        let token = handle
             .insert_source(XDPEventSource::new(&background_executor), {
                 let this = this.clone();
                 move |event, _, _| {
@@ -611,8 +812,15 @@ impl X11Client {
                     match event {
                         XDPEvent::WindowAppearance(appearance) => {
                             client.with_common(|common| common.appearance = appearance);
-                            for window in client.0.borrow_mut().windows.values_mut() {
-                                window.window.set_appearance(appearance);
+                            let windows = client
+                                .0
+                                .borrow()
+                                .windows
+                                .values()
+                                .map(|window| window.window.clone())
+                                .collect::<Vec<_>>();
+                            for mut window in windows {
+                                window.set_appearance(appearance);
                             }
                         }
                         XDPEvent::ButtonLayout(layout_str) => {
@@ -620,8 +828,15 @@ impl X11Client {
                                 .log_err()
                                 .unwrap_or_else(WindowButtonLayout::linux_default);
                             client.with_common(|common| common.button_layout = layout);
-                            for window in client.0.borrow_mut().windows.values_mut() {
-                                window.window.set_button_layout();
+                            let windows = client
+                                .0
+                                .borrow()
+                                .windows
+                                .values()
+                                .map(|window| window.window.clone())
+                                .collect::<Vec<_>>();
+                            for window in windows {
+                                window.set_button_layout();
                             }
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
@@ -662,6 +877,8 @@ impl X11Client {
         loop {
             let mut events = Vec::new();
             let mut windows_to_refresh = FxHashSet::default();
+            let mut present_completions: SmallVec<[(xproto::Window, u32, Instant); 2]> =
+                SmallVec::new();
 
             let mut last_key_release = None;
 
@@ -675,6 +892,15 @@ impl X11Client {
                         match event {
                             Event::Expose(expose_event) => {
                                 windows_to_refresh.insert(expose_event.window);
+                            }
+                            Event::PresentCompleteNotify(complete_event) => {
+                                if complete_event.kind == present::CompleteKind::NOTIFY_MSC {
+                                    present_completions.push((
+                                        complete_event.window,
+                                        complete_event.serial,
+                                        Instant::now(),
+                                    ));
+                                }
                             }
                             Event::KeyRelease(_) => {
                                 if let Some(last_keymap_change_event) =
@@ -746,7 +972,8 @@ impl X11Client {
                 events.push(keymap_change_event);
             }
 
-            if events.is_empty() && windows_to_refresh.is_empty() {
+            if events.is_empty() && windows_to_refresh.is_empty() && present_completions.is_empty()
+            {
                 break;
             }
 
@@ -800,6 +1027,11 @@ impl X11Client {
                 }
             }
 
+            let had_present_completions = !present_completions.is_empty();
+            for (x_window, serial, signal_at) in present_completions {
+                self.handle_present_notify(x_window, serial, signal_at, &mut windows_to_refresh);
+            }
+
             for x_window in windows_to_refresh {
                 let window = self
                     .0
@@ -816,8 +1048,59 @@ impl X11Client {
                     });
                 }
             }
+
+            // Yield back to calloop after running a vblank-paced frame so
+            // foreground tasks and timers still run if rendering exceeds one
+            // refresh interval; ping ensures any events buffered in xcb during
+            // the draw are drained on the next turn.
+            if had_present_completions {
+                self.0.borrow().event_ping.ping();
+                break;
+            }
         }
         Ok(())
+    }
+
+    fn handle_present_notify(
+        &self,
+        x_window: xproto::Window,
+        serial: u32,
+        signal_at: Instant,
+        windows_to_refresh: &mut FxHashSet<xproto::Window>,
+    ) {
+        let (window, require_presentation) = {
+            let mut state_guard = self.0.borrow_mut();
+            let state = &mut *state_guard;
+            let Some(window_ref) = state.windows.get_mut(&x_window) else {
+                return;
+            };
+            let is_visible = window_ref.visibility().is_visible();
+            match window_ref.pacer.on_notify(serial, is_visible, signal_at) {
+                PresentNotifyAction::Ignore => return,
+                PresentNotifyAction::Park => {
+                    if let Some(token) = window_ref.watchdog_token.take() {
+                        state.loop_handle.remove(token);
+                    }
+                    if windows_to_refresh.remove(&x_window) {
+                        (window_ref.window.clone(), true)
+                    } else {
+                        return;
+                    }
+                }
+                PresentNotifyAction::Refresh { next_serial } => {
+                    let window = window_ref.window.clone();
+                    state.send_present_notify(x_window, next_serial);
+                    (window, windows_to_refresh.remove(&x_window))
+                }
+            }
+        };
+
+        window.refresh(RequestFrameOptions {
+            require_presentation,
+            force_render: false,
+            signal_at: PlatformFrameSignal::capture(|| signal_at),
+            signal_source: FrameRequestSource::NativeCallback,
+        });
     }
 
     pub fn enable_ime(&self) {
@@ -1708,6 +1991,7 @@ impl X11Client {
             .context("X11: Failed to generate window ID")?;
 
         let xcb_connection = state.xcb_connection.clone();
+        let render_xcb_connection = state.render_xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
@@ -1727,6 +2011,7 @@ impl X11Client {
             compositor_gpu,
             params,
             &xcb_connection,
+            &render_xcb_connection,
             client_side_decorations_supported,
             x_root_index,
             x_window,
@@ -1752,7 +2037,8 @@ impl X11Client {
 
         let window_ref = WindowRef {
             window: window.0.clone(),
-            refresh_state: None,
+            pacer: PresentPacer::new(),
+            watchdog_token: None,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -1974,125 +2260,156 @@ impl X11ClientState {
         self.xim_handler = Some(xim_handler);
     }
 
-    fn update_refresh_loop(&mut self, x_window: xproto::Window) {
+    fn schedule_frame(&mut self, x_window: xproto::Window) {
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
         let is_visible = window_ref.visibility().is_visible();
-        match (is_visible, window_ref.refresh_state.take()) {
-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
-            | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
-                window_ref.refresh_state = refresh_state;
-            }
-            (
-                false,
-                Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                }),
-            ) => {
-                self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
-            }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
-            (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
+        if let Some(serial) = window_ref.pacer.schedule_frame(is_visible, Instant::now()) {
+            self.send_present_notify(x_window, serial);
+        }
+    }
 
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
+    fn on_frame_acquired(&mut self, x_window: xproto::Window, acquire_duration: Duration) {
+        enum Action {
+            None,
+            SendPresentNotify(u32),
+            RemoveToken(RegistrationToken),
+        }
 
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
+        let action = {
+            let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                return;
+            };
+            let is_visible = window_ref.visibility().is_visible();
+            if acquire_duration < window_ref.pacer.blocked_acquire_threshold() {
+                return;
+            }
+            match window_ref
+                .pacer
+                .on_frame_acquired(acquire_duration, is_visible, Instant::now())
+            {
+                Some(serial) => Action::SendPresentNotify(serial),
+                None => match window_ref.watchdog_token.take() {
+                    Some(token) => Action::RemoveToken(token),
+                    None => Action::None,
+                },
+            }
+        };
 
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
+        match action {
+            Action::None => {}
+            Action::SendPresentNotify(serial) => {
+                self.send_present_notify(x_window, serial);
+            }
+            Action::RemoveToken(token) => {
+                self.loop_handle.remove(token);
             }
         }
     }
 
-    #[must_use]
-    fn start_refresh_loop(
-        &self,
-        x_window: xproto::Window,
-        refresh_rate: Duration,
-    ) -> RegistrationToken {
-        self.loop_handle
-            .insert_source(calloop::timer::Timer::immediate(), {
-                let this = self.this.clone();
-                move |mut instant, (), _| {
-                    let Some(client) = this.get_client() else {
-                        return calloop::timer::TimeoutAction::Drop;
-                    };
-                    let xcb_connection = {
-                        let mut state = client.0.borrow_mut();
-                        let xcb_connection = state.xcb_connection.clone();
-                        if let Some(window) = state.windows.get_mut(&x_window) {
-                            let window = window.window.clone();
-                            drop(state);
-                            window.refresh(RequestFrameOptions {
-                                require_presentation: false,
-                                force_render: false,
-                                signal_at: PlatformFrameSignal::capture(|| instant),
-                                signal_source: FrameRequestSource::LocalSchedule,
-                            });
-                        }
-                        xcb_connection
-                    };
-                    client.process_x11_events(&xcb_connection).log_err();
+    fn update_refresh_loop(&mut self, x_window: xproto::Window) {
+        enum UpdateAction {
+            None,
+            SendPresentNotify(u32),
+            RemoveToken(RegistrationToken),
+        }
 
-                    // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
-                    calloop::timer::TimeoutAction::ToInstant(instant)
+        let action = {
+            let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                return;
+            };
+            if window_ref.visibility().is_visible() {
+                match window_ref.pacer.on_visible(Instant::now()) {
+                    Some(serial) => UpdateAction::SendPresentNotify(serial),
+                    None => UpdateAction::None,
                 }
-            })
-            .expect("Failed to initialize window refresh timer")
+            } else {
+                window_ref.pacer.on_hidden();
+                match window_ref.watchdog_token.take() {
+                    Some(token) => UpdateAction::RemoveToken(token),
+                    None => UpdateAction::None,
+                }
+            }
+        };
+
+        match action {
+            UpdateAction::None => {}
+            UpdateAction::SendPresentNotify(serial) => {
+                self.send_present_notify(x_window, serial);
+            }
+            UpdateAction::RemoveToken(token) => {
+                self.loop_handle.remove(token);
+            }
+        }
+    }
+
+    /// Sends `PresentNotifyMSC(target_msc = 0, divisor = 1, remainder = 0)` so
+    /// the X server notifies us on the next vblank of whichever CRTC currently
+    /// drives `x_window` (or on its 1 Hz DPMS fallback clock when powered off).
+    fn send_present_notify(&mut self, x_window: xproto::Window, serial: u32) {
+        let sent = self
+            .xcb_connection
+            .present_notify_msc(x_window, serial, 0, 1, 0)
+            .map(|cookie| cookie.ignore_error());
+        match sent {
+            Ok(()) => {
+                xcb_flush(&self.xcb_connection);
+                self.ensure_present_watchdog(x_window);
+            }
+            Err(err) => {
+                let err = handle_connection_error(err);
+                log::warn!("Failed to request X11 Present NotifyMSC: {err:?}");
+            }
+        }
+    }
+
+    fn ensure_present_watchdog(&mut self, x_window: xproto::Window) {
+        let needs_watchdog = self
+            .windows
+            .get(&x_window)
+            .is_some_and(|window_ref| window_ref.watchdog_token.is_none());
+        if !needs_watchdog {
+            return;
+        }
+        let token = self
+            .loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(PRESENT_NOTIFY_TIMEOUT),
+                {
+                    let this = self.this.clone();
+                    move |_, (), _| {
+                        let Some(client) = this.get_client() else {
+                            return calloop::timer::TimeoutAction::Drop;
+                        };
+                        let mut state_guard = client.0.borrow_mut();
+                        let state = &mut *state_guard;
+                        let Some(window_ref) = state.windows.get_mut(&x_window) else {
+                            return calloop::timer::TimeoutAction::Drop;
+                        };
+                        let is_visible = window_ref.visibility().is_visible();
+                        match window_ref.pacer.on_watchdog(is_visible, Instant::now()) {
+                            WatchdogAction::Stop => {
+                                window_ref.watchdog_token = None;
+                                calloop::timer::TimeoutAction::Drop
+                            }
+                            WatchdogAction::Wait(remaining) => {
+                                calloop::timer::TimeoutAction::ToDuration(remaining)
+                            }
+                            WatchdogAction::Rearm { next_serial } => {
+                                state.send_present_notify(x_window, next_serial);
+                                calloop::timer::TimeoutAction::ToDuration(PRESENT_NOTIFY_TIMEOUT)
+                            }
+                        }
+                    }
+                },
+            )
+            .expect("Failed to initialize X11 Present watchdog timer");
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.watchdog_token = Some(token);
+        } else {
+            self.loop_handle.remove(token);
+        }
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
@@ -2225,19 +2542,6 @@ impl X11ClientState {
         .log_err();
         self.xcb_connection.flush().log_err();
     }
-}
-
-// Adapted from:
-// https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
-    if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
-        return Duration::from_millis(16);
-    }
-
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
 }
 
 /// Applies a mapped/obscured change to the refresh loop and reports the
@@ -3220,5 +3524,173 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn present_pacer_arms_before_refresh_and_parks_when_idle() {
+        let mut pacer = PresentPacer::new();
+        let start = Instant::now();
+
+        let first = pacer.on_visible(start).expect("visible should arm notify");
+        assert_eq!(pacer.on_visible(start), None);
+
+        // First completion refreshes and pre-arms the next vblank.
+        let second = match pacer.on_notify(first, true, start + Duration::from_millis(16)) {
+            PresentNotifyAction::Refresh { next_serial } => next_serial,
+            other => panic!("expected Refresh, got {other:?}"),
+        };
+        assert_ne!(first, second);
+
+        // Stale serial is ignored.
+        assert_eq!(
+            pacer.on_notify(first, true, start + Duration::from_millis(20)),
+            PresentNotifyAction::Ignore
+        );
+
+        // Without another schedule_frame, the next completion parks the window.
+        assert_eq!(
+            pacer.on_notify(second, true, start + Duration::from_millis(32)),
+            PresentNotifyAction::Park
+        );
+
+        // Scheduling a frame while parked arms a new NotifyMSC immediately.
+        let third = pacer
+            .schedule_frame(true, start + Duration::from_millis(50))
+            .expect("schedule_frame while parked should arm");
+        assert_eq!(
+            pacer.schedule_frame(true, start + Duration::from_millis(51)),
+            None
+        );
+
+        // Continuous animation keeps refreshing on every vblank.
+        let fourth = match pacer.on_notify(third, true, start + Duration::from_millis(66)) {
+            PresentNotifyAction::Refresh { next_serial } => next_serial,
+            other => panic!("expected Refresh, got {other:?}"),
+        };
+        assert_eq!(
+            pacer.schedule_frame(true, start + Duration::from_millis(70)),
+            None
+        );
+        assert!(matches!(
+            pacer.on_notify(fourth, true, start + Duration::from_millis(82)),
+            PresentNotifyAction::Refresh { .. }
+        ));
+    }
+
+    #[test]
+    fn present_pacer_ignores_stale_notify_across_hide_and_show() {
+        let mut pacer = PresentPacer::new();
+        let start = Instant::now();
+
+        let first = pacer.on_visible(start).unwrap();
+        pacer.on_hidden();
+        assert_eq!(
+            pacer.on_notify(first, false, start),
+            PresentNotifyAction::Ignore
+        );
+
+        let second = pacer.on_visible(start + Duration::from_millis(5)).unwrap();
+        assert_eq!(
+            pacer.on_notify(first, true, start + Duration::from_millis(16)),
+            PresentNotifyAction::Ignore
+        );
+        assert!(matches!(
+            pacer.on_notify(second, true, start + Duration::from_millis(16)),
+            PresentNotifyAction::Refresh { .. }
+        ));
+    }
+
+    #[test]
+    fn present_pacer_watchdog_waits_and_rearms() {
+        let mut pacer = PresentPacer::new();
+        let start = Instant::now();
+        let first = pacer.on_visible(start).unwrap();
+
+        // Still within 1 Hz DPMS fallback window: keep waiting.
+        assert_eq!(
+            pacer.on_watchdog(true, start + Duration::from_secs(1)),
+            WatchdogAction::Wait(PRESENT_NOTIFY_TIMEOUT - Duration::from_secs(1))
+        );
+
+        // Past timeout with a frame scheduled: re-arm with a fresh serial.
+        let second = match pacer.on_watchdog(true, start + PRESENT_NOTIFY_TIMEOUT) {
+            WatchdogAction::Rearm { next_serial } => next_serial,
+            other => panic!("expected Rearm, got {other:?}"),
+        };
+        assert_ne!(first, second);
+        // Old serial is now stale.
+        assert_eq!(
+            pacer.on_notify(first, true, start + Duration::from_secs(3)),
+            PresentNotifyAction::Ignore
+        );
+        let third = match pacer.on_notify(second, true, start + Duration::from_secs(3)) {
+            PresentNotifyAction::Refresh { next_serial } => next_serial,
+            other => panic!("expected Refresh, got {other:?}"),
+        };
+        assert_ne!(second, third);
+
+        // Past timeout with no frame scheduled: stop the watchdog.
+        assert_eq!(
+            pacer.on_watchdog(
+                true,
+                start + Duration::from_secs(3) + PRESENT_NOTIFY_TIMEOUT
+            ),
+            WatchdogAction::Stop
+        );
+    }
+
+    #[test]
+    fn present_pacer_rearms_and_drops_stale_serial_after_blocked_acquire() {
+        let mut pacer = PresentPacer::new();
+        let start = Instant::now();
+        let first = pacer.on_visible(start).unwrap();
+
+        let second = match pacer.on_notify(first, true, start + Duration::from_millis(16)) {
+            PresentNotifyAction::Refresh { next_serial } => next_serial,
+            other => panic!("expected Refresh, got {other:?}"),
+        };
+        assert_eq!(
+            pacer.schedule_frame(true, start + Duration::from_millis(17)),
+            None
+        );
+        // Second consecutive vblank establishes a 16 ms refresh interval (threshold 8 ms).
+        let prearmed = match pacer.on_notify(second, true, start + Duration::from_millis(32)) {
+            PresentNotifyAction::Refresh { next_serial } => next_serial,
+            other => panic!("expected Refresh, got {other:?}"),
+        };
+        assert_eq!(
+            pacer.schedule_frame(true, start + Duration::from_millis(33)),
+            None
+        );
+
+        // A short GPU fence wait below half the refresh interval does not rearm.
+        assert_eq!(
+            pacer.on_frame_acquired(
+                Duration::from_millis(3),
+                true,
+                start + Duration::from_millis(36)
+            ),
+            None
+        );
+
+        // A full-vblank blocked acquire invalidates the stale serial and rearms.
+        let rearmed = pacer
+            .on_frame_acquired(
+                Duration::from_millis(15),
+                true,
+                start + Duration::from_millis(48),
+            )
+            .expect("blocked acquire while animating should rearm");
+        assert_ne!(prearmed, rearmed);
+        // The pre-armed notification that arrived during the blocked acquire is ignored.
+        assert_eq!(
+            pacer.on_notify(prearmed, true, start + Duration::from_millis(49)),
+            PresentNotifyAction::Ignore
+        );
+        // The freshly armed notification resumes normal pacing.
+        assert!(matches!(
+            pacer.on_notify(rearmed, true, start + Duration::from_millis(65)),
+            PresentNotifyAction::Refresh { .. }
+        ));
     }
 }
