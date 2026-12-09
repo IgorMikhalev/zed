@@ -8,7 +8,6 @@ use collections::{HashMap, HashSet};
 use db::kvp::Dismissable;
 use db::sqlez;
 use fs::Fs;
-use futures::FutureExt as _;
 use gpui::{
     Animation, AnimationExt as _, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, MouseDownEvent, Render, SharedString, Task, TaskExt, WeakEntity, Window,
@@ -24,7 +23,7 @@ use ui::{
     ModalHeader, Section, Tooltip, prelude::*,
 };
 use util::ResultExt;
-use workspace::{ModalView, MultiWorkspace, Workspace};
+use workspace::{ModalView, MultiWorkspace, PathList, Workspace};
 
 use crate::{
     Agent, AgentPanel,
@@ -126,9 +125,26 @@ impl AgentImportStatus {
     }
 }
 
+fn importable_count_label(count: usize) -> SharedString {
+    match count {
+        0 => "No new threads".into(),
+        1 => "1 new thread".into(),
+        count => format!("{count} new threads").into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ImportScope {
+    #[default]
+    ActiveProject,
+    AllOpenProjects,
+}
+
 pub struct ThreadImportModal {
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
+    scope: ImportScope,
+    fetch_tasks: Vec<Task<anyhow::Result<()>>>,
     multi_workspace: WeakEntity<MultiWorkspace>,
     agent_entries: Vec<AgentEntry>,
     unchecked_agents: HashSet<AgentId>,
@@ -187,6 +203,8 @@ impl ThreadImportModal {
         let this = Self {
             focus_handle: cx.focus_handle(),
             workspace,
+            scope: ImportScope::default(),
+            fetch_tasks: Vec::new(),
             multi_workspace,
             agent_entries,
             unchecked_agents: HashSet::default(),
@@ -210,6 +228,8 @@ impl ThreadImportModal {
     }
 
     fn fetch_sessions(&mut self, cx: &mut Context<Self>) {
+        // Before any early return, so a previous scope's results never land.
+        self.fetch_tasks.clear();
         if self.agent_entries.is_empty() {
             return;
         }
@@ -219,7 +239,13 @@ impl ThreadImportModal {
             return;
         };
 
-        let stores = resolve_agent_connection_stores(&multi_workspace, cx);
+        let Some(active_workspace) = self.workspace.upgrade() else {
+            self.mark_all_agents_failed("Could not find workspace to import from.");
+            return;
+        };
+
+        let stores =
+            resolve_agent_connection_stores(&multi_workspace, &active_workspace, self.scope, cx);
         if stores.is_empty() {
             log::error!("Did not find any workspaces to import from");
             self.mark_all_agents_failed("Did not find any workspaces to import from.");
@@ -244,7 +270,7 @@ impl ThreadImportModal {
         for agent_id in self.agent_ids() {
             let task =
                 fetch_sessions_for_agent(agent_id, existing_sessions.clone(), stores.clone(), cx);
-            cx.spawn(async move |this, cx| {
+            let fetch_task = cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |this, cx| {
                     let AgentSessionFetchResult {
@@ -259,9 +285,18 @@ impl ThreadImportModal {
                     this.is_fetching_sessions = this.has_loading_agents();
                     cx.notify();
                 })
-            })
-            .detach_and_log_err(cx);
+            });
+            self.fetch_tasks.push(fetch_task);
         }
+    }
+
+    fn set_scope(&mut self, scope: ImportScope, cx: &mut Context<Self>) {
+        if self.is_importing || self.scope == scope {
+            return;
+        }
+        self.scope = scope;
+        self.fetch_sessions(cx);
+        cx.notify();
     }
 
     fn mark_all_agents_failed(&mut self, message: impl Into<SharedString>) {
@@ -499,14 +534,11 @@ impl Render for ThreadImportModal {
                         AgentImportStatus::Loading => this,
                         AgentImportStatus::Ready {
                             importable_count: count,
-                        } => {
-                            let label: SharedString = if count == 0 {
-                                "No threads".into()
-                            } else {
-                                format!("{} threads", count).into()
-                            };
-                            this.child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                        }
+                        } => this.child(
+                            Label::new(importable_count_label(count))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                         AgentImportStatus::Unsupported => this.child(
                             Icon::new(IconName::Warning)
                                 .color(Color::Warning)
@@ -580,6 +612,28 @@ impl Render for ThreadImportModal {
                     )
                     .section(
                         Section::new().child(
+                            Checkbox::new(
+                                "thread-import-scope",
+                                if self.scope == ImportScope::ActiveProject {
+                                    ToggleState::Selected
+                                } else {
+                                    ToggleState::Unselected
+                                },
+                            )
+                            .label("Only threads of this project")
+                            .disabled(self.is_importing)
+                            .on_click(cx.listener(|this, state: &ToggleState, _window, cx| {
+                                let scope = if state.selected() {
+                                    ImportScope::ActiveProject
+                                } else {
+                                    ImportScope::AllOpenProjects
+                                };
+                                this.set_scope(scope, cx);
+                            })),
+                        ),
+                    )
+                    .section(
+                        Section::new().child(
                             v_flex()
                                 .id("thread-import-agent-list")
                                 .max_h(rems_from_px(320_f32))
@@ -638,38 +692,79 @@ impl Render for ThreadImportModal {
     }
 }
 
-fn resolve_agent_connection_stores(
+struct ImportSource {
+    workspace: Entity<Workspace>,
+    /// `None` lists every session.
+    project_paths: Option<PathList>,
+}
+
+fn resolve_import_sources(
     multi_workspace: &Entity<MultiWorkspace>,
+    active_workspace: &Entity<Workspace>,
+    scope: ImportScope,
     cx: &App,
-) -> Vec<Entity<AgentConnectionStore>> {
-    let mut stores = Vec::new();
-    let mut included_local_store = false;
+) -> Vec<ImportSource> {
+    if scope == ImportScope::ActiveProject {
+        let project_paths = active_workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .worktree_paths(cx)
+            .folder_path_list()
+            .clone();
+        if project_paths.is_empty() {
+            return Vec::new();
+        }
+        return vec![ImportSource {
+            workspace: active_workspace.clone(),
+            project_paths: Some(project_paths),
+        }];
+    }
+
+    let mut sources = Vec::new();
+    let mut included_local_workspace = false;
 
     for workspace in multi_workspace.read(cx).workspaces() {
-        let workspace = workspace.read(cx);
-        let project = workspace.project().read(cx);
+        let project = workspace.read(cx).project().read(cx);
 
         // We only want to include scores from one local workspace, since we
         // know that they live on the same machine
-        let include_store = if project.is_remote() {
+        let include_workspace = if project.is_remote() {
             true
-        } else if project.is_local() && !included_local_store {
-            included_local_store = true;
+        } else if project.is_local() && !included_local_workspace {
+            included_local_workspace = true;
             true
         } else {
             false
         };
 
-        if !include_store {
-            continue;
-        }
-
-        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-            stores.push(panel.read(cx).connection_store().clone());
+        if include_workspace {
+            sources.push(ImportSource {
+                workspace: workspace.clone(),
+                project_paths: None,
+            });
         }
     }
 
-    stores
+    sources
+}
+
+fn resolve_agent_connection_stores(
+    multi_workspace: &Entity<MultiWorkspace>,
+    active_workspace: &Entity<Workspace>,
+    scope: ImportScope,
+    cx: &App,
+) -> Vec<(Entity<AgentConnectionStore>, Option<PathList>)> {
+    resolve_import_sources(multi_workspace, active_workspace, scope, cx)
+        .into_iter()
+        .filter_map(|source| {
+            let panel = source.workspace.read(cx).panel::<AgentPanel>(cx)?;
+            Some((
+                panel.read(cx).connection_store().clone(),
+                source.project_paths,
+            ))
+        })
+        .collect()
 }
 
 struct AgentSessionFetchResult {
@@ -686,74 +781,93 @@ struct AgentSessionFetchStats {
     errors: Vec<SharedString>,
 }
 
+pub(crate) enum SessionListOutcome {
+    ConnectionFailed(acp_thread::LoadError),
+    Unsupported,
+    ListFailed(anyhow::Error),
+    Listed(SessionByAgent),
+}
+
+pub(crate) fn list_sessions_for_project(
+    store: &Entity<AgentConnectionStore>,
+    agent_id: AgentId,
+    project_paths: Option<PathList>,
+    cx: &mut App,
+) -> Task<SessionListOutcome> {
+    let remote_connection = store
+        .read(cx)
+        .project()
+        .read(cx)
+        .remote_connection_options(cx)
+        .cloned();
+    let agent = Agent::from(agent_id.clone());
+    let server = agent.server(<dyn Fs>::global(cx), ThreadStore::global(cx));
+    let entry = store.update(cx, |store, cx| store.request_connection(agent, server, cx));
+    let wait_for_connection = entry.read(cx).wait_for_connection();
+
+    cx.spawn(async move |cx| {
+        let state = match wait_for_connection.await {
+            Ok(state) => state,
+            Err(error) => {
+                log::warn!("Failed to connect to {agent_id} to list sessions: {error}");
+                return SessionListOutcome::ConnectionFailed(error);
+            }
+        };
+
+        let Some(list) = cx.update(|cx| state.connection.session_list(cx)) else {
+            return SessionListOutcome::Unsupported;
+        };
+
+        match collect_all_sessions(
+            agent_id.clone(),
+            remote_connection,
+            list,
+            project_paths.as_ref(),
+            cx,
+        )
+        .await
+        {
+            Ok(sessions) => SessionListOutcome::Listed(sessions),
+            Err(error) => {
+                log::warn!("Failed to list sessions for {agent_id}: {error}");
+                SessionListOutcome::ListFailed(error)
+            }
+        }
+    })
+}
+
 fn fetch_sessions_for_agent(
     agent_id: AgentId,
     existing_sessions: HashSet<acp::SessionId>,
-    stores: Vec<Entity<AgentConnectionStore>>,
+    stores: Vec<(Entity<AgentConnectionStore>, Option<PathList>)>,
     cx: &mut App,
 ) -> Task<AgentSessionFetchResult> {
-    let mut wait_for_connection_tasks = Vec::new();
+    let list_tasks = stores
+        .into_iter()
+        .map(|(store, project_paths)| {
+            list_sessions_for_project(&store, agent_id.clone(), project_paths, cx)
+        })
+        .collect::<Vec<_>>();
 
-    for store in stores {
-        let remote_connection = store
-            .read(cx)
-            .project()
-            .read(cx)
-            .remote_connection_options(cx)
-            .cloned();
-        let agent = Agent::from(agent_id.clone());
-        let server = agent.server(<dyn Fs>::global(cx), ThreadStore::global(cx));
-        let entry = store.update(cx, |store, cx| store.request_connection(agent, server, cx));
-
-        wait_for_connection_tasks.push(entry.read(cx).wait_for_connection().map({
-            let agent_id = agent_id.clone();
-            move |result| (agent_id, remote_connection, result)
-        }));
-    }
-
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_cx| {
         let mut stats = AgentSessionFetchStats::default();
-        let results = futures::future::join_all(wait_for_connection_tasks).await;
-
-        let mut page_tasks = Vec::new();
-        for (agent_id, remote_connection, result) in results {
-            let state = match result {
-                Ok(state) => state,
-                Err(error) => {
-                    log::warn!("Failed to connect to {agent_id} to list sessions: {error}");
-                    stats.errors.push(error.to_string().into());
-                    continue;
-                }
-            };
-
-            let Some(list) = cx.update(|cx| state.connection.session_list(cx)) else {
-                stats.unsupported_attempt_count += 1;
-                continue;
-            };
-
-            stats.supported_attempt_count += 1;
-            page_tasks.push(cx.spawn({
-                let list = list.clone();
-                let agent_id_for_error = agent_id.clone();
-                async move |cx| {
-                    (
-                        agent_id_for_error,
-                        collect_all_sessions(agent_id, remote_connection, list, cx).await,
-                    )
-                }
-            }));
-        }
-
         let mut sessions_by_agent = Vec::new();
-        for (agent_id, result) in futures::future::join_all(page_tasks).await {
-            match result {
-                Ok(sessions) => {
+        for outcome in futures::future::join_all(list_tasks).await {
+            match outcome {
+                SessionListOutcome::ConnectionFailed(error) => {
+                    stats.errors.push(error.to_string().into());
+                }
+                SessionListOutcome::Unsupported => {
+                    stats.unsupported_attempt_count += 1;
+                }
+                SessionListOutcome::ListFailed(error) => {
+                    stats.supported_attempt_count += 1;
+                    stats.errors.push(error.to_string().into());
+                }
+                SessionListOutcome::Listed(sessions) => {
+                    stats.supported_attempt_count += 1;
                     stats.successful_attempt_count += 1;
                     sessions_by_agent.push(sessions);
-                }
-                Err(error) => {
-                    log::warn!("Failed to list sessions for {agent_id}: {error}");
-                    stats.errors.push(error.to_string().into());
                 }
             }
         }
@@ -795,21 +909,39 @@ async fn collect_all_sessions(
     agent_id: AgentId,
     remote_connection: Option<RemoteConnectionOptions>,
     list: std::rc::Rc<dyn acp_thread::AgentSessionList>,
+    project_paths: Option<&PathList>,
     cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<SessionByAgent> {
+    let cwds = match project_paths {
+        Some(project_paths) => project_paths.paths().iter().cloned().map(Some).collect(),
+        None => vec![None],
+    };
     let mut sessions = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let request = AgentSessionListRequest {
-            cursor: cursor.clone(),
-            ..Default::default()
-        };
-        let task = cx.update(|cx| list.list_sessions(request, cx));
-        let response = task.await?;
-        sessions.extend(response.sessions);
-        match response.next_cursor {
-            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-            _ => break,
+    let mut seen_sessions = HashSet::default();
+    for cwd in cwds {
+        let mut cursor: Option<String> = None;
+        loop {
+            let request = AgentSessionListRequest {
+                cwd: cwd.clone(),
+                cursor: cursor.clone(),
+                ..Default::default()
+            };
+            let task = cx.update(|cx| list.list_sessions(request, cx));
+            let response = task.await?;
+            // Agents may ignore `cwd`.
+            sessions.extend(response.sessions.into_iter().filter(|session| {
+                let in_project = project_paths.is_none_or(|project_paths| {
+                    session
+                        .work_dirs
+                        .as_ref()
+                        .is_some_and(|work_dirs| session_matches_project(work_dirs, project_paths))
+                });
+                in_project && seen_sessions.insert(session.session_id.clone())
+            }));
+            match response.next_cursor {
+                Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+                _ => break,
+            }
         }
     }
     Ok(SessionByAgent {
@@ -819,11 +951,25 @@ async fn collect_all_sessions(
     })
 }
 
+/// A subfolder does not match: the sidebar would show its thread under no project.
+pub(crate) fn session_matches_project(work_dirs: &PathList, project_paths: &PathList) -> bool {
+    if work_dirs.is_empty() || project_paths.is_empty() {
+        return false;
+    }
+    if work_dirs == project_paths {
+        return true;
+    }
+    match work_dirs.paths() {
+        [work_dir] => project_paths.paths().contains(work_dir),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
-struct SessionByAgent {
-    agent_id: AgentId,
-    remote_connection: Option<RemoteConnectionOptions>,
-    sessions: Vec<acp_thread::AgentSessionInfo>,
+pub(crate) struct SessionByAgent {
+    pub(crate) agent_id: AgentId,
+    pub(crate) remote_connection: Option<RemoteConnectionOptions>,
+    pub(crate) sessions: Vec<acp_thread::AgentSessionInfo>,
 }
 
 fn count_importable_threads_by_agent(
@@ -852,7 +998,7 @@ fn count_importable_threads_by_agent(
     counts_by_agent
 }
 
-fn collect_importable_threads(
+pub(crate) fn collect_importable_threads(
     sessions_by_agent: Vec<SessionByAgent>,
     mut existing_sessions: HashSet<acp::SessionId>,
 ) -> Vec<ThreadMetadata> {
@@ -991,7 +1137,6 @@ mod tests {
     use chrono::Utc;
     use gpui::TestAppContext;
     use std::path::Path;
-    use workspace::PathList;
 
     fn make_session(
         session_id: &str,
@@ -1008,6 +1153,252 @@ mod tests {
             created_at,
             meta: None,
         }
+    }
+
+    struct CwdIgnoringSessionList {
+        sessions: Vec<AgentSessionInfo>,
+        requested_cwds: std::cell::RefCell<Vec<Option<std::path::PathBuf>>>,
+    }
+
+    impl acp_thread::AgentSessionList for CwdIgnoringSessionList {
+        fn list_sessions(
+            &self,
+            request: AgentSessionListRequest,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<acp_thread::AgentSessionListResponse>> {
+            self.requested_cwds.borrow_mut().push(request.cwd);
+            Task::ready(Ok(acp_thread::AgentSessionListResponse::new(
+                self.sessions.clone(),
+            )))
+        }
+
+        fn into_any(self: std::rc::Rc<Self>) -> std::rc::Rc<dyn std::any::Any> {
+            self
+        }
+    }
+
+    fn make_sessions_around_project() -> Vec<AgentSessionInfo> {
+        let session = |id: &str, dirs: Option<&[&str]>| {
+            make_session(id, None, dirs.map(PathList::new), None, None)
+        };
+        vec![
+            session("app", Some(&["/work/app"])),
+            session("lib", Some(&["/work/lib"])),
+            session("both", Some(&["/work/lib", "/work/app"])),
+            session("subfolder", Some(&["/work/app/src"])),
+            session("parent", Some(&["/work"])),
+            session("name-prefix", Some(&["/work/application"])),
+            session("extra-directory", Some(&["/work/app", "/other"])),
+            session("other", Some(&["/other"])),
+            session("no-directories", None),
+        ]
+    }
+
+    fn session_ids(sessions: &SessionByAgent) -> Vec<&str> {
+        sessions
+            .sessions
+            .iter()
+            .map(|session| session.session_id.0.as_ref())
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_collect_all_sessions_filters_when_agent_ignores_cwd(cx: &mut TestAppContext) {
+        let list = std::rc::Rc::new(CwdIgnoringSessionList {
+            sessions: make_sessions_around_project(),
+            requested_cwds: Default::default(),
+        });
+        let project_paths = PathList::new(&[Path::new("/work/app"), Path::new("/work/lib")]);
+
+        let sessions = collect_all_sessions(
+            AgentId::new("agent-a"),
+            None,
+            list.clone(),
+            Some(&project_paths),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("listing should succeed");
+
+        assert_eq!(
+            *list.requested_cwds.borrow(),
+            vec![
+                Some(std::path::PathBuf::from("/work/app")),
+                Some(std::path::PathBuf::from("/work/lib")),
+            ]
+        );
+        assert_eq!(session_ids(&sessions), vec!["app", "lib", "both"]);
+    }
+
+    struct PagedSessionList {
+        requests: std::cell::RefCell<Vec<(Option<std::path::PathBuf>, Option<String>)>>,
+    }
+
+    impl acp_thread::AgentSessionList for PagedSessionList {
+        fn list_sessions(
+            &self,
+            request: AgentSessionListRequest,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<acp_thread::AgentSessionListResponse>> {
+            self.requests
+                .borrow_mut()
+                .push((request.cwd.clone(), request.cursor.clone()));
+            let Some(cwd) = request.cwd else {
+                return Task::ready(Ok(acp_thread::AgentSessionListResponse::new(Vec::new())));
+            };
+            let page = request.cursor.unwrap_or_else(|| "first".to_string());
+            let session = make_session(
+                &format!("{}-{page}", cwd.display()),
+                None,
+                Some(PathList::new(&[cwd.as_path()])),
+                None,
+                None,
+            );
+            let mut response = acp_thread::AgentSessionListResponse::new(vec![session]);
+            if page == "first" {
+                response.next_cursor = Some("second".to_string());
+            }
+            Task::ready(Ok(response))
+        }
+
+        fn into_any(self: std::rc::Rc<Self>) -> std::rc::Rc<dyn std::any::Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_collect_all_sessions_pages_each_root_from_the_start(cx: &mut TestAppContext) {
+        let list = std::rc::Rc::new(PagedSessionList {
+            requests: Default::default(),
+        });
+        let project_paths = PathList::new(&[Path::new("/work/app"), Path::new("/work/lib")]);
+
+        let sessions = collect_all_sessions(
+            AgentId::new("agent-a"),
+            None,
+            list.clone(),
+            Some(&project_paths),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("listing should succeed");
+
+        let app = Some(std::path::PathBuf::from("/work/app"));
+        let lib = Some(std::path::PathBuf::from("/work/lib"));
+        assert_eq!(
+            *list.requests.borrow(),
+            vec![
+                (app.clone(), None),
+                (app, Some("second".to_string())),
+                (lib.clone(), None),
+                (lib, Some("second".to_string())),
+            ]
+        );
+        assert_eq!(
+            session_ids(&sessions),
+            vec![
+                "/work/app-first",
+                "/work/app-second",
+                "/work/lib-first",
+                "/work/lib-second"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_collect_all_sessions_without_project_lists_everything(cx: &mut TestAppContext) {
+        let list = std::rc::Rc::new(CwdIgnoringSessionList {
+            sessions: make_sessions_around_project(),
+            requested_cwds: Default::default(),
+        });
+
+        let sessions = collect_all_sessions(
+            AgentId::new("agent-a"),
+            None,
+            list.clone(),
+            None,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("listing should succeed");
+
+        assert_eq!(*list.requested_cwds.borrow(), vec![None]);
+        assert_eq!(sessions.sessions.len(), 9);
+    }
+
+    #[gpui::test]
+    async fn test_resolve_import_sources_by_scope(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/work/app", serde_json::json!({ "file.txt": "" }))
+            .await;
+        fs.insert_tree("/work/lib", serde_json::json!({ "file.txt": "" }))
+            .await;
+        let app_project = project::Project::test(fs.clone(), ["/work/app".as_ref()], cx).await;
+        let lib_project = project::Project::test(fs, ["/work/lib".as_ref()], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(app_project, window, cx));
+        let app_workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("window should exist");
+        let lib_workspace = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.test_add_workspace(lib_project, window, cx)
+            })
+            .expect("window should exist");
+        let multi_workspace = multi_workspace
+            .entity(cx)
+            .expect("window should hold a multi-workspace");
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let sources = resolve_import_sources(
+                &multi_workspace,
+                &lib_workspace,
+                ImportScope::ActiveProject,
+                cx,
+            );
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].workspace, lib_workspace);
+            assert_eq!(
+                sources[0].project_paths,
+                Some(PathList::new(&[Path::new("/work/lib")]))
+            );
+
+            let sources = resolve_import_sources(
+                &multi_workspace,
+                &lib_workspace,
+                ImportScope::AllOpenProjects,
+                cx,
+            );
+            assert_eq!(sources.len(), 1, "only the first local workspace is listed");
+            assert_eq!(sources[0].workspace, app_workspace);
+            assert_eq!(sources[0].project_paths, None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_resolve_import_sources_without_folders_is_empty(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("window should exist");
+        let multi_workspace = window
+            .entity(cx)
+            .expect("window should hold a multi-workspace");
+
+        cx.update(|cx| {
+            let sources = resolve_import_sources(
+                &multi_workspace,
+                &workspace,
+                ImportScope::ActiveProject,
+                cx,
+            );
+            assert!(sources.is_empty());
+        });
     }
 
     #[test]
