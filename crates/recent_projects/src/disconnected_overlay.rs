@@ -1,10 +1,13 @@
-use gpui::{ClickEvent, DismissEvent, EventEmitter, FocusHandle, Focusable, Render, WeakEntity};
+use gpui::{
+    ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+};
 use project::project_settings::ProjectSettings;
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 use ui::{ElevationIndex, Modal, ModalFooter, ModalHeader, Section, prelude::*};
 use workspace::{
-    ModalView, MultiWorkspace, OpenOptions, Workspace, notifications::DetachAndPromptErr,
+    ModalView, MultiWorkspace, OpenOptions, ProjectGroupKey, Workspace,
+    notifications::DetachAndPromptErr,
 };
 
 use crate::open_remote_project;
@@ -137,6 +140,39 @@ impl DisconnectedOverlay {
         .detach_and_prompt_err("Failed to reconnect", window, cx, |_, _, _| None);
     }
 
+    fn find_project_to_close(&self, cx: &App) -> Option<(Entity<MultiWorkspace>, ProjectGroupKey)> {
+        let workspace = self.workspace.upgrade()?;
+        let multi_workspace = workspace.read(cx).multi_workspace()?.upgrade()?;
+        let project_group_key = workspace.read(cx).project_group_key(cx);
+        let multi_workspace_state = multi_workspace.read(cx);
+        // A restored session lists every project in the sidebar but opens only the active one,
+        // so projects without an open workspace count too.
+        let has_other_projects = multi_workspace_state
+            .workspaces()
+            .any(|other| other != &workspace)
+            || multi_workspace_state
+                .project_group_keys()
+                .iter()
+                .any(|key| key != &project_group_key);
+        has_other_projects.then_some((multi_workspace, project_group_key))
+    }
+
+    fn closes_window(&self, cx: &App) -> bool {
+        self.find_project_to_close(cx).is_none()
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((multi_workspace, project_group_key)) = self.find_project_to_close(cx) else {
+            window.remove_window();
+            return;
+        };
+        multi_workspace
+            .update(cx, |multi_workspace, cx| {
+                multi_workspace.remove_project_group(&project_group_key, window, cx)
+            })
+            .detach_and_prompt_err("Failed to close project", window, cx, |_, _, _| None);
+    }
+
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
         self.finished = true;
         cx.emit(DismissEvent)
@@ -146,6 +182,11 @@ impl DisconnectedOverlay {
 impl Render for DisconnectedOverlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let can_reconnect = matches!(self.host, Host::RemoteServerProject(..));
+        let close_label = if self.closes_window(cx) {
+            "Close Window"
+        } else {
+            "Close Project"
+        };
 
         let message = match &self.host {
             Host::CollabGuestProject => {
@@ -192,11 +233,11 @@ impl Render for DisconnectedOverlay {
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new("close-window", "Close Window")
+                                    Button::new("close", close_label)
                                         .style(ButtonStyle::Filled)
                                         .layer(ElevationIndex::ModalSurface)
-                                        .on_click(cx.listener(move |_, _, window, _| {
-                                            window.remove_window();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close(window, cx);
                                         })),
                                 )
                                 .when(can_reconnect, |el| {
@@ -211,5 +252,149 @@ impl Render for DisconnectedOverlay {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fs::FakeFs;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::Project;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use workspace::{AppState, PathList, ProjectGroupKey, SerializedProjectGroupState};
+
+    use super::*;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            AppState::test(cx);
+        });
+    }
+
+    fn open_overlay(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<DisconnectedOverlay> {
+        workspace.update_in(cx, |workspace, window, cx| {
+            let handle = cx.entity().downgrade();
+            workspace.toggle_modal(window, cx, |_, cx| DisconnectedOverlay {
+                finished: false,
+                workspace: handle,
+                host: Host::CollabGuestProject,
+                focus_handle: cx.focus_handle(),
+            });
+            workspace
+                .active_modal::<DisconnectedOverlay>(cx)
+                .expect("the disconnected overlay should be open")
+        })
+    }
+
+    #[gpui::test]
+    async fn test_close_leaves_other_projects_in_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/local", json!({ "file.txt": "" })).await;
+        fs.insert_tree("/remote", json!({ "file.txt": "" })).await;
+        let local_project = Project::test(fs.clone(), ["/local".as_ref()], cx).await;
+        let remote_project = Project::test(fs, ["/remote".as_ref()], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        let local_workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let remote_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.test_add_workspace(remote_project, window, cx)
+        });
+        multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+        cx.run_until_parked();
+
+        let overlay = open_overlay(&remote_workspace, cx);
+        assert!(!overlay.read_with(cx, |overlay, cx| overlay.closes_window(cx)));
+
+        overlay.update_in(cx, |overlay, window, cx| overlay.close(window, cx));
+        cx.run_until_parked();
+
+        let local_key =
+            local_workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            let workspaces = multi_workspace.workspaces().cloned().collect::<Vec<_>>();
+            assert_eq!(workspaces, vec![local_workspace.clone()]);
+            assert_eq!(multi_workspace.workspace(), &local_workspace);
+            assert_eq!(
+                multi_workspace.project_group_keys(),
+                vec![local_key.clone()]
+            );
+        });
+        assert_eq!(cx.windows().len(), 1, "the window should stay open");
+    }
+
+    #[gpui::test]
+    async fn test_close_leaves_projects_listed_without_open_workspace(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/local", json!({ "file.txt": "" })).await;
+        fs.insert_tree("/remote", json!({ "file.txt": "" })).await;
+        let remote_project = Project::test(fs, ["/remote".as_ref()], cx).await;
+        let remote_key = remote_project.read_with(cx, |project, cx| project.project_group_key(cx));
+        let local_key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/local")]));
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(remote_project, window, cx));
+        let remote_workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        // A restored session lists every project in the sidebar but opens only the active one.
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.restore_project_groups(
+                vec![
+                    SerializedProjectGroupState {
+                        key: remote_key.clone(),
+                        expanded: true,
+                    },
+                    SerializedProjectGroupState {
+                        key: local_key.clone(),
+                        expanded: true,
+                    },
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let overlay = open_overlay(&remote_workspace, cx);
+        assert!(!overlay.read_with(cx, |overlay, cx| overlay.closes_window(cx)));
+
+        overlay.update_in(cx, |overlay, window, cx| overlay.close(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 1, "the window should stay open");
+        multi_workspace.read_with(cx, |multi_workspace, _| {
+            assert_eq!(
+                multi_workspace.project_group_keys(),
+                vec![local_key.clone()]
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_close_removes_window_with_one_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/remote", json!({ "file.txt": "" })).await;
+        let remote_project = Project::test(fs, ["/remote".as_ref()], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(remote_project, window, cx));
+        let remote_workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+
+        let overlay = open_overlay(&remote_workspace, cx);
+        assert!(overlay.read_with(cx, |overlay, cx| overlay.closes_window(cx)));
+
+        overlay.update_in(cx, |overlay, window, cx| overlay.close(window, cx));
+        cx.run_until_parked();
+
+        assert!(cx.windows().is_empty(), "the window should be closed");
     }
 }
