@@ -1,0 +1,597 @@
+#!/usr/bin/env bash
+
+# Checks that the personal fork's features still work after an update.
+#
+#   script/fork-test          the fork's cargo tests: every test below must exist and pass
+#   script/fork-test --e2e    also end to end: a dev build of Zed and its CLI, with an ssh host in Docker
+#   script/fork-test --e2e-only
+#   --keep                    keep the end-to-end run's folder and container for a look afterwards
+#
+# The end-to-end checks need Docker running. They never touch the installed Zed: the dev build runs
+# with its own data folder (settings, database) and a stand-in agent (script/fork-test-agent) under
+# the id claude-acp. A Zed window opens while they run. A fresh target/ may need LK_CUSTOM_WEBRTC
+# (see .claude/skills/fork-update/SKILL.md).
+
+set -euo pipefail
+
+usage() {
+    sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+run_cargo=1 run_e2e=0 keep=0
+for argument in "$@"; do
+    case "$argument" in
+        --e2e) run_e2e=1 ;;
+        --e2e-only) run_e2e=1 run_cargo=0 ;;
+        --keep) keep=1 ;;
+        *) usage ;;
+    esac
+done
+
+cd "$(dirname "$0")/.."
+repo="$(pwd -P)"
+
+# The tests the fork's patches add. A test lost while resolving a rebase conflict fails the run
+# here; a patch that adds or renames a test updates this list.
+fork_crates=(agent_ui recent_projects sidebar zed)
+fork_tests=(
+    # crates/agent_ui/src/agent_connection_store.rs
+    test_connection_whose_agent_exited_is_made_again
+    # crates/agent_ui/src/archive_flag_store.rs
+    test_parse_flag_lines_takes_the_newest_change_per_session
+    test_parse_flag_lines_skips_lines_it_cannot_use
+    test_host_file_store_compacts_once_most_lines_are_replaced
+    test_host_file_store_load_compacts_the_file
+    test_host_file_store_compaction_keeps_the_file_when_the_upload_is_cut_off
+    test_host_file_store_does_not_compact_a_file_of_current_lines
+    test_host_file_store_compaction_keeps_a_line_appended_after_the_read
+    test_host_file_store_reads_back_what_it_appended
+    test_host_file_store_read_fails_on_an_unreadable_file
+    test_host_file_store_read_fails_on_an_unsearchable_folder
+    test_ids_the_file_cannot_hold_never_block_the_host
+    test_write_args_pass_ids_only_as_positional_parameters
+    test_record_local_change_writes_only_real_changes_of_remote_threads
+    test_failed_write_is_kept_across_a_restart_and_flushed_once
+    test_check_id_refuses_anything_a_shell_could_read_as_syntax
+    # crates/agent_ui/src/host_thread_requests.rs
+    test_request_is_taken_created_on_its_host_and_answered
+    test_failed_request_is_answered_with_the_reason
+    test_request_beyond_the_host_is_refused
+    test_withdrawn_or_old_request_makes_no_thread
+    test_request_id
+    test_watch_script_reports_requests_already_waiting
+    test_watch_script_reports_ids_appended_later
+    test_one_watcher_per_host_that_restarts_until_the_host_is_gone
+    # crates/agent_ui/src/session_discovery.rs
+    test_agents_to_discover_are_this_hosts_agents_and_the_selected_one
+    test_panel_discovers_on_remote_connect_and_reconnect
+    test_panel_discovers_again_when_the_host_reports_its_agents
+    test_refresh_threads_action_lists_again
+    test_send_is_blocked_after_another_machine_continued_the_thread
+    test_send_is_allowed_after_a_turn_this_machine_did_not_prompt
+    test_send_is_blocked_when_another_machine_continued_after_a_turn_this_machine_did_not_prompt
+    test_panel_does_not_discover_for_local_project
+    test_refresh_adds_unknown_project_sessions_archived
+    test_refresh_skips_agents_that_cannot_list_or_fail
+    test_refresh_notice_says_what_was_found
+    test_refresh_adds_nothing_while_the_flag_file_is_unreadable
+    test_refresh_takes_the_hosts_flags_without_archiving_worktrees_or_writing_back
+    test_refresh_writes_this_machines_change_before_taking_the_hosts_flags
+    test_refresh_takes_a_newer_change_of_another_machine_over_a_late_write
+    test_refresh_keeps_an_archive_made_while_it_read_the_hosts_flags
+    test_set_arrival_state_keeps_the_five_most_recent_per_project_active
+    test_failure_line_keeps_the_start_of_the_first_line
+    test_refresh_with_other_folders_runs_after_the_running_one
+    test_refresh_requested_while_one_runs_joins_it
+    # crates/agent_ui/src/thread_dispatch.rs
+    test_create_thread_sends_prompt_without_activating_thread
+    test_threads_dispatched_at_once_keep_their_own_titles
+    test_prompt_waits_until_the_agent_has_the_title
+    test_failed_dispatch_leaves_no_thread
+    test_request_with_unknown_field_is_refused
+    # crates/agent_ui/src/thread_import.rs
+    test_collect_all_sessions_filters_when_agent_ignores_cwd
+    test_collect_all_sessions_pages_each_root_from_the_start
+    test_collect_all_sessions_without_project_lists_everything
+    test_resolve_import_sources_by_scope
+    test_resolve_import_sources_without_folders_is_empty
+    # crates/recent_projects/src/disconnected_overlay.rs
+    test_close_leaves_other_projects_in_window
+    test_close_leaves_projects_listed_without_open_workspace
+    test_dismiss_button_closes_overlay_when_focus_is_elsewhere
+    test_close_removes_window_with_one_project
+    # crates/sidebar/src/sidebar_tests.rs
+    test_archive_remote_thread_activates_next_thread
+    # crates/zed/src/zed/open_listener.rs
+    test_workspace_for_background_thread_keeps_active_workspace
+    test_a_connected_workspace_is_preferred_over_a_dead_one_for_the_same_project
+    test_remote_workspace_for_background_thread_finds_open_project
+    test_host_is_watched_for_thread_requests_once_a_project_opens
+    test_remote_workspace_for_background_thread_refuses_unconnected_host
+    test_remote_workspace_for_background_thread_opens_project_in_background
+    test_remote_workspace_for_background_thread_refuses_missing_project
+    test_background_workspace_restoring_its_items_leaves_focus
+    test_agent_thread_request_is_answered_on_the_cli
+    test_invalid_agent_thread_request_is_refused_on_the_cli
+)
+
+failures=()
+pass() { echo "ok    $1"; }
+fail() {
+    echo "FAIL  $1"
+    [[ $# -lt 2 ]] || echo "      $2"
+    failures+=("$1")
+}
+
+run_cargo_tests() {
+    echo "== cargo tests of the fork (${#fork_tests[@]})"
+    local log
+    log="$(mktemp -t fork-test-cargo)"
+    local packages=()
+    for crate in "${fork_crates[@]}"; do packages+=(-p "$crate"); done
+    # The names are filters: other tests whose names contain one of them run too, harmlessly.
+    cargo test --locked --no-fail-fast "${packages[@]}" -- "${fork_tests[@]}" 2>&1 | tee "$log" |
+        grep -E '^test .* \.\.\. |^error|panicked' || true
+    local name result
+    for name in "${fork_tests[@]}"; do
+        result="$( { grep -E "^test (.*::)?${name} \.\.\. " "$log" || true; } |
+            sed -E 's/.* \.\.\. ([A-Za-z]+).*/\1/' | sort -u)"
+        case "$result" in
+            ok) ;;
+            "") fail "$name" "did not run: the test is missing or its crate did not build (log: $log)" ;;
+            *) fail "$name" "$result (log: $log)" ;;
+        esac
+    done
+    if grep -qE '^error(\[|:)' "$log"; then
+        fail "cargo test" "cargo reported errors (log: $log)"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# End to end
+
+host_container=zed-fork-test-host
+host_image=zed-fork-test-host
+builder_image="zed-fork-test-builder:$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+host_user=zed
+host_projects=/home/zed/Projects/Fork
+remote_project="$host_projects/fork-test-project"
+caller_project="$host_projects/fork-test-caller"
+hub="${AGENT_HUB:-$HOME/Projects/.agent-hub}"
+
+run=""
+zed_pids=()
+
+cleanup() {
+    local pid
+    for pid in "${zed_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    [[ -z "$run" ]] || stop_zed_of_run
+    if (( keep )); then
+        [[ -z "$run" ]] || echo "kept: $run (container $host_container; docker rm -f $host_container)"
+        return
+    fi
+    docker rm -f "$host_container" >/dev/null 2>&1 || true
+    [[ -z "$run" ]] || rm -rf "$run"
+}
+
+stop_zed_of_run() {
+    local pids
+    pids="$(pgrep -f -- "--user-data-dir $run/data" || true)"
+    [[ -z "$pids" ]] || kill $pids 2>/dev/null || true
+}
+
+# Waits for a condition the dev Zed brings about on its own time. Only while the test runs.
+wait_for() {
+    local seconds="$1"
+    shift
+    local deadline=$((SECONDS + seconds))
+    "$@" && return 0
+    echo "      waiting up to ${seconds}s for: $*"
+    until "$@"; do
+        (( SECONDS < deadline )) || return 1
+        sleep 0.5
+    done
+}
+
+db() { sqlite3 -readonly "$run/data/db/0-dev/db.sqlite" "$1" 2>/dev/null; }
+thread_title() { db "select coalesce(nullif(title_override, ''), title) from sidebar_threads where session_id = '$1'"; }
+thread_archived() { db "select archived from sidebar_threads where session_id = '$1'"; }
+thread_is_remote() { [[ -n "$(db "select remote_connection from sidebar_threads where session_id = '$1'")" ]]; }
+has_thread() { [[ -n "$(db "select 1 from sidebar_threads where session_id = '$1'")" ]]; }
+calls() { cat "$run/agent-state/$1/calls.jsonl" 2>/dev/null; }
+agent_got_prompt() { calls "$1" | grep -F '"session/prompt"' | grep -qF "$2"; }
+on_host() { docker exec -i -u "$host_user" "$host_container" "$@"; }
+
+check_prerequisites() {
+    local tool missing=()
+    for tool in docker ssh-keygen sqlite3 python3; do
+        command -v "$tool" >/dev/null || missing+=("$tool")
+    done
+    (( ${#missing[@]} == 0 )) || { echo "missing: ${missing[*]}" >&2; exit 1; }
+    docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }
+}
+
+build_this_mac() {
+    echo "== building zed and cli (debug)"
+    cargo build --locked -p zed -p cli
+}
+
+# The host is Linux like the owner's hosts, so its remote server is built in a container. The
+# cargo registry and target folder live in Docker volumes, so later runs build incrementally.
+# Four jobs: more run out of the memory of a default Docker Desktop VM (8 GB). debug-embed: a debug
+# server reads its assets from the checkout otherwise, which the host does not have.
+build_remote_server() {
+    echo "== building remote_server for Linux (in Docker; the first time takes a while)"
+    docker build -q -t "$builder_image" --build-arg "toolchain=${builder_image#*:}" - >/dev/null <<'DOCKERFILE'
+ARG toolchain
+FROM rust:${toolchain}-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang lld && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+    docker run --rm \
+        -v "$repo:/src:ro" \
+        -v zed-fork-test-cargo-registry:/usr/local/cargo/registry \
+        -v zed-fork-test-cargo-git:/usr/local/cargo/git \
+        -v zed-fork-test-target:/target \
+        -v "$run:/out" \
+        -e CARGO_TARGET_DIR=/target \
+        -e RUSTUP_TOOLCHAIN="${builder_image#*:}" \
+        -e CARGO_PROFILE_DEV_DEBUG=0 \
+        -e CARGO_BUILD_JOBS=4 \
+        -w /src "$builder_image" \
+        sh -c 'cargo build --locked -p remote_server --features debug-embed && cp /target/debug/remote-server /out/remote_server'
+}
+
+start_host() {
+    echo "== starting the ssh host"
+    docker build -q -t "$host_image" - >/dev/null <<'DOCKERFILE'
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-server python3 zsh git procps util-linux ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -s /bin/bash zed \
+    && mkdir -p /run/sshd \
+    && ssh-keygen -A
+CMD install -d -m 700 -o zed -g zed /home/zed/.ssh \
+    && printf '%s\n' "$AUTHORIZED_KEY" > /home/zed/.ssh/authorized_keys \
+    && chown zed:zed /home/zed/.ssh/authorized_keys && chmod 600 /home/zed/.ssh/authorized_keys \
+    && exec /usr/sbin/sshd -D -e
+DOCKERFILE
+    docker rm -f "$host_container" >/dev/null 2>&1 || true
+    # The run folder has the same path on the host, since the agent's settings name it there too.
+    docker run -d --name "$host_container" --hostname "$host_container" \
+        -p 127.0.0.1::22 \
+        -v "$run:$run" \
+        -e AUTHORIZED_KEY="$(cat "$run/key.pub")" \
+        "$host_image" >/dev/null
+    local port
+    port="$(docker port "$host_container" 22/tcp | head -1 | sed 's/.*://')"
+    cat > "$run/ssh_config" <<EOF
+Host zed-fork-test
+    HostName 127.0.0.1
+    Port $port
+    User $host_user
+    IdentityFile $run/key
+    IdentitiesOnly yes
+    UserKnownHostsFile $run/known_hosts
+    StrictHostKeyChecking accept-new
+    BatchMode yes
+EOF
+    wait_for 30 ssh -F "$run/ssh_config" zed-fork-test true ||
+        { echo "the ssh host does not answer" >&2; exit 1; }
+
+    on_host sh -c "mkdir -p '$host_projects' && for p in '$remote_project' '$caller_project'; do
+        git init -q \"\$p\" && git -C \"\$p\" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m first; done"
+    # The hub's own scripts, as on the owner's hosts, so the dispatch from the host is the real one.
+    if [[ -d "$hub/bin" ]]; then
+        cp -R "$hub/bin" "$run/hub-bin"
+        on_host sh -c "mkdir -p ~/Projects/.agent-hub && git init -q ~/Projects/.agent-hub && cp -R '$run/hub-bin' ~/Projects/.agent-hub/bin"
+    fi
+}
+
+write_settings() {
+    mkdir -p "$run/data/config" "$run/agent-state" "$run/local-project"
+    cp script/fork-test-agent "$run/fork-test-agent"
+    python3 -I - "$run" > "$run/data/config/settings.json" <<'PY'
+import json, sys
+run = sys.argv[1]
+print(json.dumps({
+    "ssh_connections": [{"host": "zed-fork-test", "args": ["-F", f"{run}/ssh_config"]}],
+    "agent_servers": {
+        "claude-acp": {
+            "type": "custom",
+            "command": f"{run}/fork-test-agent",
+            "env": {"FORK_TEST_STATE": f"{run}/agent-state"},
+        }
+    },
+    "auto_update": False,
+    "telemetry": {"diagnostics": False, "metrics": False},
+    "cli_default_open_behavior": "existing_window",
+}, indent=2))
+PY
+}
+
+# Zed on macOS logs to ~/Library/Logs/Zed whatever its data folder, so its own home keeps the
+# installed Zed's log apart. ssh takes its home from the password database, not from HOME.
+zed_env() {
+    mkdir -p "$run/home"
+    env HOME="$run/home" ZED_RELEASE_CHANNEL=dev ZED_COPY_REMOTE_SERVER="$run/remote_server" "$@"
+}
+zed_log() { cat "$run/home/Library/Logs/Zed/Zed.log" 2>/dev/null; }
+reconnected() { zed_log | grep -q "Successfully reconnected"; }
+discovered_or_failed() { has_thread seed-recent || zed_log | grep -q "Failed to open project"; }
+
+# A dev build cannot hand a CLI request to a running Zed (only an installed app can), so every CLI
+# call here starts a Zed of its own, which is stopped afterwards.
+cli_request() {
+    local name="$1" request="$2"
+    printf '%s\n' "$request" > "$run/$name.json"
+    local status=0
+    zed_env "$repo/target/debug/cli" --zed "$repo/target/debug/zed" --user-data-dir "$run/data" \
+        --agent-thread "$run/$name.json" > "$run/$name.out" 2> "$run/$name.err" || status=$?
+    echo "$status" > "$run/$name.status"
+}
+
+e2e_cli() {
+    echo "== CLI: zed --agent-thread in a local project"
+    local request answer session
+    request="$(python3 -I -c 'import json,sys; print(json.dumps({"action": "create", "project": sys.argv[1],
+        "agent": "claude-acp", "title": "Fork test local", "prompt": "Fork test: say hello",
+        "config_options": [{"id": "model", "value": "sonnet"}]}))' "$run/local-project")"
+    cli_request cli-local "$request"
+    answer="$(cat "$run/cli-local.out")"
+    session="$(python3 -I -c 'import json,sys; a=json.loads(sys.argv[1]); print(a["session_id"] if a.get("sent") else "")' "$answer" 2>/dev/null || true)"
+    if [[ "$(cat "$run/cli-local.status")" == 0 && -n "$session" ]]; then
+        pass "cli: the answer names the thread and says the prompt was sent"
+    else
+        fail "cli: the answer names the thread and says the prompt was sent" \
+            "exit $(cat "$run/cli-local.status"), out: $answer, err: $(cat "$run/cli-local.err")"
+    fi
+    if [[ -n "$session" ]]; then
+        if wait_for 30 agent_got_prompt mac "Fork test: say hello"; then
+            pass "cli: the agent got the prompt"
+        else
+            fail "cli: the agent got the prompt"
+        fi
+        if calls mac | grep -F '"session/set_config_option"' | grep -qF '"sonnet"'; then
+            pass "cli: the requested model was set"
+        else
+            fail "cli: the requested model was set"
+        fi
+        # The agent names the session after its answer; the requested title must stay.
+        if wait_for 15 has_thread "$session" && sleep 2 && [[ "$(thread_title "$session")" == "Fork test local" ]]; then
+            pass "cli: the thread keeps the requested title after the agent's answer"
+        else
+            fail "cli: the thread keeps the requested title after the agent's answer" "title: $(thread_title "$session")"
+        fi
+    fi
+    stop_zed_of_run
+
+    echo "== CLI: a request the agent cannot follow"
+    request="$(python3 -I -c 'import json,sys; print(json.dumps({"action": "create", "project": sys.argv[1],
+        "agent": "claude-acp", "title": "Fork test bad model", "prompt": "Fork test: never sent",
+        "config_options": [{"id": "model", "value": "no-such-model"}]}))' "$run/local-project")"
+    cli_request cli-refused "$request"
+    if [[ "$(cat "$run/cli-refused.status")" != 0 ]] && grep -q "no-such-model" "$run/cli-refused.err"; then
+        pass "cli: a model the agent does not offer is refused with the reason"
+    else
+        fail "cli: a model the agent does not offer is refused with the reason" \
+            "exit $(cat "$run/cli-refused.status"), err: $(cat "$run/cli-refused.err")"
+    fi
+    sleep 2
+    if [[ -z "$(db "select 1 from sidebar_threads where title = 'Fork test bad model' or title_override = 'Fork test bad model'")" ]]; then
+        pass "cli: the refused request leaves no thread"
+    else
+        fail "cli: the refused request leaves no thread"
+    fi
+    stop_zed_of_run
+}
+
+# The agent hub's zed-dispatch as a thread on this Mac runs it, against the dev build. It runs from
+# a copy of the hub, with the run's home and projects folders, so its brief lands in the run.
+e2e_mac_dispatch() {
+    echo "== zed-dispatch on this Mac"
+    if [[ ! -d "$hub/bin" ]]; then
+        fail "mac: zed-dispatch" "no agent hub at $hub (set AGENT_HUB)"
+        return
+    fi
+    local projects="$run/projects" copy="$run/mac-hub"
+    mkdir -p "$copy" "$projects/Fork"
+    git init -q "$copy" && cp -R "$hub/bin" "$copy/bin"
+    for project in fork-test-mac-target fork-test-mac-caller; do
+        git init -q "$projects/Fork/$project"
+        git -C "$projects/Fork/$project" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m first
+    done
+    cat > "$run/zed-cli" <<EOF
+#!/bin/sh
+exec env HOME="$run/home" ZED_RELEASE_CHANNEL=dev "$repo/target/debug/cli" --zed "$repo/target/debug/zed" --user-data-dir "$run/data" "\$@"
+EOF
+    chmod +x "$run/zed-cli"
+    local status=0 title="Fork test mac dispatch" brief="Fork test: brief from the Mac"
+    (cd "$projects/Fork/fork-test-mac-caller" &&
+        env -u CLAUDE_CODE_SESSION_ID HOME="$run/home" PROJECTS_ROOT="$projects" \
+            ZED_DISPATCH_ALLOW_OUTSIDE=1 ZED_DISPATCH_CLI="$run/zed-cli" \
+            "$copy/bin/zed-dispatch" --title "$title" --model sonnet --effort high fork-test-mac-target "$brief") \
+        > "$run/mac-dispatch.out" 2> "$run/mac-dispatch.err" || status=$?
+    if [[ "$status" == 0 ]]; then
+        pass "mac: zed-dispatch got Zed's answer"
+    else
+        fail "mac: zed-dispatch got Zed's answer" \
+            "exit $status, out: $(cat "$run/mac-dispatch.out"), err: $(cat "$run/mac-dispatch.err")"
+        stop_zed_of_run
+        return
+    fi
+    if wait_for 30 agent_got_prompt mac "$brief"; then
+        pass "mac: the agent got the brief"
+    else
+        fail "mac: the agent got the brief"
+    fi
+    local option
+    for option in '"model", "value": "sonnet"' '"effort", "value": "high"'; do
+        if calls mac | grep -F '"session/set_config_option"' | grep -qF "$option"; then
+            pass "mac: --model and --effort set the agent's option $option"
+        else
+            fail "mac: --model and --effort set the agent's option $option"
+        fi
+    done
+    if [[ -n "$(db "select 1 from sidebar_threads where (title = '$title' or title_override = '$title')
+            and folder_paths like '%fork-test-mac-target%'")" ]]; then
+        pass "mac: the thread is in the target project with its title"
+    else
+        fail "mac: the thread is in the target project with its title"
+    fi
+    if compgen -G "$copy/mailbox/fork-test-mac-target/*-from-fork-test-mac-caller.md" > /dev/null; then
+        pass "mac: the brief file is in the hub's mailbox"
+    else
+        fail "mac: the brief file is in the hub's mailbox"
+    fi
+    stop_zed_of_run
+}
+
+nanos_ago() { python3 -I -c 'import sys,time; print(time.time_ns() - int(float(sys.argv[1]) * 86400e9))' "$1"; }
+iso_ago() {
+    python3 -I -c 'import datetime,sys; t=datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=float(sys.argv[1])); print(t.isoformat().replace("+00:00","Z"))' "$1"
+}
+
+seed_host_sessions() {
+    mkdir -p "$run/agent-state/host"
+    python3 -I - "$remote_project" "$caller_project" "$(iso_ago 0.05)" "$(iso_ago 30)" > "$run/agent-state/host/sessions.json" <<'PY'
+import json, sys
+project, other, recent, old = sys.argv[1:]
+print(json.dumps([
+    {"sessionId": "seed-recent", "cwd": project, "title": "Seed recent", "updatedAt": recent},
+    {"sessionId": "seed-old", "cwd": project, "title": "Seed old", "updatedAt": old},
+    {"sessionId": "seed-flag-archived", "cwd": project, "title": "Seed flag archived", "updatedAt": recent},
+    {"sessionId": "seed-flag-active", "cwd": project, "title": "Seed flag active", "updatedAt": old},
+    {"sessionId": "seed-other-project", "cwd": other, "title": "Seed other project", "updatedAt": recent},
+]))
+PY
+    local at
+    at="$(nanos_ago 1)"
+    on_host sh -c "mkdir -p ~/.local/share/zed-thread-flags && cat > ~/.local/share/zed-thread-flags/archive.jsonl" <<EOF
+{"v":1,"agent":"claude-acp","session":"seed-flag-archived","archived":true,"at":$at}
+{"v":1,"agent":"claude-acp","session":"seed-flag-active","archived":false,"at":$at}
+EOF
+}
+
+e2e_remote() {
+    echo "== ssh host: discovery when the project opens"
+    seed_host_sessions
+    # Discovery asks the agent the panel has selected, as the owner's Zed has Claude selected; a
+    # new profile would select Zed's own agent, which keeps no threads on a host.
+    sqlite3 "$run/data/db/0-dev/db.sqlite" "insert or replace into kv_store(key, value) values
+        ('agent_panel__last_used_external_agent', '{\"agent\":{\"custom\":{\"name\":\"claude-acp\"}}}')"
+    zed_env "$repo/target/debug/zed" --user-data-dir "$run/data" "ssh://zed-fork-test$remote_project" \
+        > "$run/zed-remote.log" 2>&1 &
+    zed_pids+=($!)
+    # Connecting uploads the remote server the first time.
+    wait_for 240 discovered_or_failed || true
+    if has_thread seed-recent; then
+        pass "host: Zed connected and discovered the host's sessions"
+    else
+        fail "host: Zed connected and discovered the host's sessions" \
+            "$(zed_log | grep -E "ERROR.*(remote|ssh)" | tail -3) (log: $run/home/Library/Logs/Zed/Zed.log)"
+        return
+    fi
+    sleep 2
+    local session expected actual
+    for session in seed-recent:0 seed-old:1 seed-flag-archived:1 seed-flag-active:0; do
+        expected="${session#*:}" session="${session%%:*}"
+        actual="$(thread_archived "$session")"
+        if [[ "$actual" == "$expected" ]] && thread_is_remote "$session"; then
+            pass "host: $session arrived as a remote thread, archived=$expected"
+        else
+            fail "host: $session arrived as a remote thread, archived=$expected" "archived=$actual"
+        fi
+    done
+    if has_thread seed-other-project; then
+        fail "host: a session of another folder is not taken in"
+    else
+        pass "host: a session of another folder is not taken in"
+    fi
+
+    echo "== ssh host: a thread on the host starts a thread there"
+    host_dispatch "" "Fork test host" "Fork test: hello from the host"
+
+    echo "== ssh host: after a reconnect"
+    python3 -I - "$run/agent-state/host/sessions.json" "$remote_project" "$(iso_ago 0.01)" <<'PY2'
+import json, sys
+path, project, recent = sys.argv[1:]
+sessions = json.load(open(path))
+sessions.append({"sessionId": "seed-after-reconnect", "cwd": project, "title": "Seed after reconnect", "updatedAt": recent})
+json.dump(sessions, open(path, "w"))
+PY2
+    # A lost network ends the connection's proxy; the server on the host goes on, as here.
+    docker exec "$host_container" pkill -f "zed-remote-server.* proxy" || true
+    if wait_for 30 reconnected; then
+        pass "host: Zed reconnected after the connection broke"
+    else
+        fail "host: Zed reconnected after the connection broke"
+    fi
+    if wait_for 30 has_thread seed-after-reconnect; then
+        pass "host: a session added meanwhile is discovered after the reconnect"
+    else
+        fail "host: a session added meanwhile is discovered after the reconnect" \
+            "$(zed_log | grep -A1 "Failed to list sessions" | tail -2 | tr '\n' ' ')"
+    fi
+    host_dispatch "after the reconnect: " "Fork test host again" "Fork test: hello again from the host"
+}
+
+# The hub's zed-dispatch in the caller project on the host, as a thread there runs it.
+host_dispatch() {
+    local label="$1" title="$2" prompt="$3"
+    if [[ ! -d "$hub/bin" ]]; then
+        fail "host: ${label}zed-dispatch on the host" "no agent hub at $hub (set AGENT_HUB)"
+        return
+    fi
+    local status=0 output="$run/dispatch-${title// /-}"
+    docker exec -u "$host_user" -w "$caller_project" \
+        -e ZED_DISPATCH_ALLOW_OUTSIDE=1 -e ZED_DISPATCH_TAKE_WAIT=20 -e ZED_DISPATCH_ANSWER_WAIT=60 \
+        "$host_container" /home/zed/Projects/.agent-hub/bin/zed-dispatch --title "$title" \
+        fork-test-project "$prompt" > "$output.out" 2> "$output.err" || status=$?
+    if [[ "$status" == 0 ]]; then
+        pass "host: ${label}zed-dispatch on the host got Zed's answer"
+    else
+        fail "host: ${label}zed-dispatch on the host got Zed's answer" \
+            "exit $status, out: $(cat "$output.out"), err: $(cat "$output.err")"
+        return
+    fi
+    if wait_for 30 agent_got_prompt host "$prompt"; then
+        pass "host: ${label}the agent on the host got the prompt"
+    else
+        fail "host: ${label}the agent on the host got the prompt"
+    fi
+    if [[ -n "$(db "select 1 from sidebar_threads where (title = '$title' or title_override = '$title') and remote_connection is not null")" ]]; then
+        pass "host: ${label}the thread is in the remote project with its title"
+    else
+        fail "host: ${label}the thread is in the remote project with its title"
+    fi
+}
+
+run_e2e() {
+    check_prerequisites
+    run="$(mktemp -d /tmp/zed-fork-test.XXXXXX)"
+    run="$(cd "$run" && pwd -P)"
+    trap cleanup EXIT
+    echo "== end to end in $run"
+    ssh-keygen -q -t ed25519 -N "" -C zed-fork-test -f "$run/key"
+    build_this_mac
+    build_remote_server
+    write_settings
+    e2e_cli
+    e2e_mac_dispatch
+    start_host
+    e2e_remote
+}
+
+(( ! run_cargo )) || run_cargo_tests
+(( ! run_e2e )) || run_e2e
+
+echo
+if (( ${#failures[@]} )); then
+    echo "${#failures[@]} failed:"
+    printf '  %s\n' "${failures[@]}"
+    keep=1
+    exit 1
+fi
+echo "all passed"

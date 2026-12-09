@@ -1,3 +1,8 @@
+> [!NOTE]
+> This is an unofficial personal fork of [Zed](https://github.com/zed-industries/zed), not supported by Zed Industries.
+> Branch `personal` is a stable Zed tag plus a few patches; it publishes no releases.
+> Build it on Apple silicon with `script/fork-bundle`; the build has auto-update turned off.
+
 # Zed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)

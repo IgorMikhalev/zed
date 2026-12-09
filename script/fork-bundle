@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+
+# Builds the personal fork's macOS app (Apple silicon) with auto-update turned off.
+# Never pass -i: the DMG is installed by hand so the official app is not replaced by accident.
+
+set -euo pipefail
+
+if [[ $# -gt 0 ]]; then
+    echo "Usage: ${0##*/}" >&2
+    echo "Builds target/aarch64-apple-darwin/release/Zed-aarch64.dmg with updates turned off." >&2
+    exit 1
+fi
+
+cd "$(dirname "$0")/.."
+
+export ZED_UPDATE_EXPLANATION="Personal fork build: updates are off. Rebuild from the fork."
+
+script/bundle-mac aarch64-apple-darwin

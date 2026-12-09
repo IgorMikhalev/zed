@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# A stand-in agent for script/fork-test: speaks ACP v1 over stdio, answers every prompt at once
+# and lists the sessions of its state folder. Each call is appended to calls.jsonl there, so the
+# test can see what Zed asked for.
+#
+# State folder: $FORK_TEST_STATE/mac on macOS, $FORK_TEST_STATE/host elsewhere, since the same
+# settings run it on this Mac and on the ssh host.
+#   sessions.json  the sessions session/list reports; the test seeds it, session/new adds to it
+#   calls.jsonl    one line per request or notification received
+# A prompt containing "fail-prompt" is refused, to test a dispatch that cannot send.
+
+import datetime
+import json
+import os
+import platform
+import sys
+import uuid
+
+STATE = os.path.join(
+    os.environ["FORK_TEST_STATE"], "mac" if platform.system() == "Darwin" else "host"
+)
+SESSIONS = os.path.join(STATE, "sessions.json")
+CALLS = os.path.join(STATE, "calls.jsonl")
+ANSWER = "Answer from the fork test agent."
+AGENT_TITLE = "Title from the fork test agent"
+# Claude's option ids and values, which the agent hub's zed-dispatch sets from --model and --effort.
+OPTIONS = {
+    "model": ("Model", "model", ["default", "opus", "sonnet", "haiku", "fable"]),
+    "effort": ("Effort", "thought_level", ["low", "medium", "high", "xhigh", "max"]),
+}
+DEFAULTS = {"model": "default", "effort": "medium"}
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def load_sessions():
+    try:
+        with open(SESSIONS) as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return []
+
+
+def save_sessions(sessions):
+    temporary = SESSIONS + ".tmp"
+    with open(temporary, "w") as file:
+        json.dump(sessions, file, indent=1)
+    os.replace(temporary, SESSIONS)
+
+
+def touch_session(session_id, **fields):
+    sessions = load_sessions()
+    for session in sessions:
+        if session["sessionId"] == session_id:
+            session.update(fields)
+            session["updatedAt"] = now()
+            break
+    save_sessions(sessions)
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def config_options(current):
+    return [
+        {
+            "id": option_id,
+            "name": name,
+            "category": category,
+            "type": "select",
+            "currentValue": current[option_id],
+            "options": [{"value": value, "name": value} for value in values],
+        }
+        for option_id, (name, category, values) in OPTIONS.items()
+    ]
+
+
+class RpcError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+options_by_session = {}
+
+
+def handle(method, params):
+    if method == "initialize":
+        return {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": True,
+                "sessionCapabilities": {"list": {}, "resume": {}},
+            },
+            "authMethods": [],
+            "agentInfo": {"name": "fork-test-agent", "version": "1"},
+        }
+    if method == "session/new":
+        session_id = "fork-test-" + uuid.uuid4().hex[:12]
+        sessions = load_sessions()
+        sessions.append({"sessionId": session_id, "cwd": params["cwd"], "updatedAt": now()})
+        save_sessions(sessions)
+        options_by_session[session_id] = dict(DEFAULTS)
+        return {"sessionId": session_id, "configOptions": config_options(DEFAULTS)}
+    if method in ("session/load", "session/resume"):
+        session_id = params["sessionId"]
+        if not any(s["sessionId"] == session_id for s in load_sessions()):
+            raise RpcError(-32002, f"no session {session_id}")
+        current = options_by_session.setdefault(session_id, dict(DEFAULTS))
+        return {"configOptions": config_options(current)}
+    if method == "session/list":
+        cwd = params.get("cwd")
+        sessions = [s for s in load_sessions() if cwd is None or s["cwd"] == cwd]
+        return {"sessions": sessions}
+    if method == "session/set_config_option":
+        session_id, option_id, value = params["sessionId"], params["configId"], params["value"]
+        if option_id not in OPTIONS or value not in OPTIONS[option_id][2]:
+            raise RpcError(-32602, f"the agent offers no {option_id} {value}")
+        current = options_by_session.setdefault(session_id, dict(DEFAULTS))
+        current[option_id] = value
+        return {"configOptions": config_options(current)}
+    if method == "session/prompt":
+        session_id = params["sessionId"]
+        text = " ".join(
+            block.get("text", "") for block in params.get("prompt", []) if block.get("type") == "text"
+        )
+        if "fail-prompt" in text:
+            raise RpcError(-32603, "the fork test agent refuses this prompt")
+        for update in (
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": ANSWER},
+            },
+            {"sessionUpdate": "session_info_update", "title": AGENT_TITLE, "updatedAt": now()},
+        ):
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": update},
+                }
+            )
+        touch_session(session_id, title=AGENT_TITLE)
+        return {"stopReason": "end_turn"}
+    if method == "session/close":
+        return {}
+    raise RpcError(-32601, f"method not found: {method}")
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        message = json.loads(line)
+        method = message.get("method")
+        if method is None:
+            continue  # an answer to a request of ours; this agent sends none
+        with open(CALLS, "a") as calls:
+            calls.write(json.dumps({"method": method, "params": message.get("params")}) + "\n")
+        if "id" not in message:
+            continue
+        try:
+            send({"jsonrpc": "2.0", "id": message["id"], "result": handle(method, message.get("params") or {})})
+        except RpcError as error:
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": error.code, "message": str(error)}})
+
+
+if __name__ == "__main__":
+    main()
