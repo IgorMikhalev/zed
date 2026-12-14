@@ -1065,6 +1065,31 @@ mod test_support {
         agent_id: AgentId,
         telemetry_id: SharedString,
         prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
+        listed_sessions: Option<Arc<Mutex<Result<Vec<AgentSessionInfo>, String>>>>,
+        session_list_calls: Arc<AtomicUsize>,
+    }
+
+    struct StubSessionList {
+        sessions: Arc<Mutex<Result<Vec<AgentSessionInfo>, String>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AgentSessionList for StubSessionList {
+        fn list_sessions(
+            &self,
+            _request: AgentSessionListRequest,
+            _cx: &mut App,
+        ) -> Task<Result<AgentSessionListResponse>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Task::ready(match &*self.sessions.lock() {
+                Ok(sessions) => Ok(AgentSessionListResponse::new(sessions.clone())),
+                Err(message) => Err(anyhow::anyhow!(message.clone())),
+            })
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
     }
 
     enum StubPromptUpdate {
@@ -1121,6 +1146,8 @@ mod test_support {
                         .audio(acp_v2::PromptAudioCapabilities::new())
                         .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
                 ),
+                listed_sessions: None,
+                session_list_calls: Default::default(),
             }
         }
 
@@ -1241,6 +1268,29 @@ mod test_support {
         ) -> Self {
             self.permission_requests = permission_requests;
             self
+        }
+
+        /// Advertises `session/list`, answering every request with `sessions` (ignoring `cwd`).
+        pub fn with_listed_sessions(mut self, sessions: Vec<AgentSessionInfo>) -> Self {
+            self.listed_sessions = Some(Arc::new(Mutex::new(Ok(sessions))));
+            self
+        }
+
+        /// Advertises `session/list`, failing every request with `message`.
+        pub fn with_failing_session_list(mut self, message: &str) -> Self {
+            self.listed_sessions = Some(Arc::new(Mutex::new(Err(message.to_string()))));
+            self
+        }
+
+        /// Replaces what `session/list` answers, e.g. to simulate another client writing.
+        pub fn set_listed_sessions(&self, sessions: Vec<AgentSessionInfo>) {
+            if let Some(listed_sessions) = &self.listed_sessions {
+                *listed_sessions.lock() = Ok(sessions);
+            }
+        }
+
+        pub fn session_list_calls(&self) -> usize {
+            self.session_list_calls.load(Ordering::SeqCst)
         }
 
         pub fn with_supports_load_session(mut self, supports_load_session: bool) -> Self {
@@ -1619,6 +1669,14 @@ mod test_support {
                     next_truncate: self.next_truncate.clone(),
                 }) as Rc<dyn AgentSessionTruncate>
             })
+        }
+
+        fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
+            let sessions = self.listed_sessions.clone()?;
+            Some(Rc::new(StubSessionList {
+                sessions,
+                calls: self.session_list_calls.clone(),
+            }))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {

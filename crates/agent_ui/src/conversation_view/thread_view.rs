@@ -753,6 +753,8 @@ pub struct ThreadView {
     pub permission_dropdown_handle: PopoverMenuHandle<ContextMenu>,
     pub thread_retry_status: Option<RetryStatus>,
     pub(super) thread_error: Option<ThreadError>,
+    seen_host_time: Option<chrono::DateTime<chrono::Utc>>,
+    host_time_record: Option<futures::future::Shared<Task<()>>>,
     pub thread_error_markdown: Option<Entity<Markdown>>,
     pub token_limit_callout_dismissed: bool,
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
@@ -1053,6 +1055,15 @@ impl ThreadView {
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
                 event,
+                AcpThreadEvent::Stopped { .. }
+                    | AcpThreadEvent::Error
+                    | AcpThreadEvent::Refusal
+                    | AcpThreadEvent::ConnectionLost
+            ) {
+                this.record_host_time(cx);
+            }
+            if matches!(
+                event,
                 AcpThreadEvent::ToolAuthorizationRequested(_)
                     | AcpThreadEvent::ToolAuthorizationReceived(_)
             ) {
@@ -1307,6 +1318,8 @@ impl ThreadView {
             permission_dropdown_handle: PopoverMenuHandle::default(),
             thread_retry_status: None,
             thread_error: None,
+            seen_host_time: None,
+            host_time_record: None,
             thread_error_markdown: None,
             token_limit_callout_dismissed: false,
             last_token_limit_telemetry: None,
@@ -1382,6 +1395,7 @@ impl ThreadView {
                 });
             });
 
+        this.record_host_time(cx);
         if should_auto_submit {
             this.send(window, cx);
         }
@@ -2333,6 +2347,8 @@ impl ThreadView {
 
         cx.spawn_in(window, async move |this, cx| {
             let (mut content, tracked_buffers) = contents.await?;
+            this.update(cx, |this, cx| this.check_host_time(cx))?
+                .await?;
 
             cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
@@ -2397,12 +2413,14 @@ impl ThreadView {
                 .ok();
         }
 
-        let contents_task = cx.spawn_in(window, async move |_this, cx| {
+        let contents_task = cx.spawn_in(window, async move |this, cx| {
             let (contents, tracked_buffers) = contents.await?;
 
             if contents.is_empty() {
                 return Ok(None);
             }
+            this.update(cx, |this, cx| this.check_host_time(cx))?
+                .await?;
 
             let _ = cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
@@ -2414,6 +2432,51 @@ impl ThreadView {
         });
 
         self.send_content(contents_task, false, window, cx);
+    }
+
+    pub(crate) fn has_thread_error(&self) -> bool {
+        self.thread_error.is_some()
+    }
+
+    fn record_host_time(&mut self, cx: &mut Context<Self>) {
+        let Some(host_time) = crate::session_discovery::host_updated_at(&self.thread, cx) else {
+            return;
+        };
+        let record = cx.spawn(async move |this, cx| {
+            if let Some(updated_at) = host_time.await {
+                this.update(cx, |this, _| this.seen_host_time = Some(updated_at))
+                    .log_err();
+            }
+        });
+        self.host_time_record = Some(record.shared());
+    }
+
+    /// Refuses a send when another machine moved the agent's session on since this view last saw it.
+    fn check_host_time(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let record = self.host_time_record.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(record) = record {
+                record.await;
+            }
+            let Some(host_time) = this.update(cx, |this, cx| {
+                crate::session_discovery::host_updated_at(&this.thread, cx)
+            })?
+            else {
+                return Ok(());
+            };
+            let Some(updated_at) = host_time.await else {
+                return Ok(());
+            };
+            this.update(cx, |this, _| match this.seen_host_time {
+                Some(seen) if updated_at > seen => {
+                    Err(anyhow!(crate::session_discovery::CONTINUED_ELSEWHERE))
+                }
+                _ => {
+                    this.seen_host_time = Some(updated_at);
+                    Ok(())
+                }
+            })?
+        })
     }
 
     pub fn send_content(
@@ -2899,9 +2962,12 @@ impl ThreadView {
                 });
             }
 
+            this.update(cx, |this, cx| this.check_host_time(cx))?
+                .await?;
             thread
                 .update(cx, |thread, cx| thread.rewind(client_id, cx))
                 .await?;
+            this.update(cx, |this, cx| this.record_host_time(cx))?;
             this.update_in(cx, |thread, window, cx| {
                 // Rewind can outlive a source update that replaces the editor with a fallback.
                 if message_editor.read(cx).editor().read(cx).read_only(cx) {
@@ -3210,7 +3276,14 @@ impl ThreadView {
 
         let should_be_following = self.should_be_following;
         let contents_task = cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = cancelled.await {
+            let ready = match cancelled.await {
+                Ok(()) => match this.update(cx, |this, cx| this.check_host_time(cx)) {
+                    Ok(check) => check.await,
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            if let Err(error) = ready {
                 this.update(cx, |this, cx| {
                     this.message_queue.restore_after_failed_send(entry);
                     this.sync_queue_flag_to_native_thread(cx);
