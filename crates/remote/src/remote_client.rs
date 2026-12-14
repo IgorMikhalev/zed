@@ -411,6 +411,26 @@ pub fn has_active_connection(opts: &RemoteConnectionOptions, cx: &App) -> bool {
     })
 }
 
+/// The live connection to the host `opts` identifies, whichever options opened it.
+pub fn active_connection(
+    opts: &RemoteConnectionOptions,
+    cx: &App,
+) -> Option<Arc<dyn RemoteConnection>> {
+    let pool = cx.try_global::<ConnectionPool>()?;
+    pool.connections
+        .iter()
+        .find_map(|(pool_opts, entry)| match entry {
+            ConnectionPoolEntry::Connected(connection)
+                if pool_opts.identity() == opts.identity() =>
+            {
+                connection
+                    .upgrade()
+                    .filter(|connection| !connection.has_been_killed())
+            }
+            _ => None,
+        })
+}
+
 impl RemoteClient {
     pub fn new(
         unique_identifier: ConnectionIdentifier,
