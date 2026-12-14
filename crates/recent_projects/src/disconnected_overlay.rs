@@ -1,5 +1,6 @@
 use gpui::{
-    ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, Render,
+    WeakEntity,
 };
 use project::project_settings::ProjectSettings;
 use remote::RemoteConnectionOptions;
@@ -215,6 +216,12 @@ impl Render for DisconnectedOverlay {
 
         div()
             .track_focus(&self.focus_handle(cx))
+            // Buttons keep focus where it was, and the header's dismiss button sends Cancel to the
+            // focused element, which is outside the overlay when a thread took focus after it opened.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+            )
             .elevation_3(cx)
             .on_action(cx.listener(Self::cancel))
             .occlude()
@@ -258,7 +265,7 @@ impl Render for DisconnectedOverlay {
 #[cfg(test)]
 mod tests {
     use fs::FakeFs;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::Project;
     use serde_json::json;
     use std::path::PathBuf;
@@ -374,6 +381,41 @@ mod tests {
                 vec![local_key.clone()]
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_dismiss_button_closes_overlay_when_focus_is_elsewhere(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/remote", json!({ "file.txt": "" })).await;
+        let remote_project = Project::test(fs, ["/remote".as_ref()], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(remote_project, window, cx));
+        let remote_workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+
+        open_overlay(&remote_workspace, cx);
+        cx.run_until_parked();
+        let other_focus = remote_workspace.update_in(cx, |workspace, window, cx| {
+            let other_focus = workspace.active_pane().focus_handle(cx);
+            window.focus(&other_focus, cx);
+            other_focus
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| other_focus.is_focused(window)));
+
+        let dismiss_bounds = cx
+            .debug_bounds("ICON-Close")
+            .expect("the dismiss button should be rendered");
+        cx.simulate_click(dismiss_bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        remote_workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<DisconnectedOverlay>(cx).is_none());
+        });
+        assert_eq!(cx.windows().len(), 1, "the window should stay open");
     }
 
     #[gpui::test]
