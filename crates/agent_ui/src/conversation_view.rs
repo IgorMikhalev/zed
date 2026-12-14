@@ -1059,7 +1059,7 @@ impl ConnectedServerState {
 
     pub fn has_thread_error(&self, cx: &App) -> bool {
         self.active_view()
-            .map_or(false, |view| view.read(cx).thread_error.is_some())
+            .map_or(false, |view| view.read(cx).has_thread_error())
     }
 
     pub fn navigate_to_thread(&mut self, session_id: acp_v2::SessionId) {

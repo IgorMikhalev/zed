@@ -3447,6 +3447,23 @@ impl Sidebar {
                                 )
                         });
 
+                        let menu = menu.when(project_group_key.host().is_some(), |menu| {
+                            let open_workspaces = open_workspaces.clone();
+                            menu.entry(
+                                "Refresh Threads",
+                                Some(Box::new(agent_ui::RefreshThreads)),
+                                move |_window, cx| {
+                                    for workspace in &open_workspaces {
+                                        if let Some(panel) =
+                                            workspace.read(cx).panel::<AgentPanel>(cx)
+                                        {
+                                            panel.update(cx, |panel, cx| panel.refresh_threads(cx));
+                                        }
+                                    }
+                                },
+                            )
+                        });
+
                         let project_group_key = project_group_key.clone();
                         let remove_multi_workspace = multi_workspace.clone();
                         menu.separator().entry("Remove", None, move |window, cx| {
