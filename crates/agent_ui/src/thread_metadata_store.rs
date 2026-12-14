@@ -1068,7 +1068,13 @@ impl ThreadMetadataStore {
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        let was_archived = self.threads.get(&thread_id).map(|thread| thread.archived);
         self.update_archived(thread_id, true, cx);
+        if was_archived == Some(false)
+            && let Some(thread) = self.threads.get(&thread_id)
+        {
+            crate::archive_flag_store::record_local_change(thread, true, cx);
+        }
 
         if let Some(job) = archive_job {
             self.in_flight_archives.insert(thread_id, job);
@@ -1078,9 +1084,30 @@ impl ThreadMetadataStore {
     }
 
     pub fn unarchive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        // Opening any thread unarchives it, so only a real change is shared.
+        let was_archived = self.threads.get(&thread_id).map(|thread| thread.archived);
         self.update_archived(thread_id, false, cx);
+        if was_archived == Some(true)
+            && let Some(thread) = self.threads.get(&thread_id)
+        {
+            crate::archive_flag_store::record_local_change(thread, false, cx);
+        }
         // Dropping the Sender triggers cancellation in the background task.
         self.in_flight_archives.remove(&thread_id);
+    }
+
+    /// Takes the archive state another machine left on the host. Unlike `archive` and
+    /// `unarchive`, it archives no worktree and writes nothing back to the host.
+    pub(crate) fn apply_host_archive_flag(
+        &mut self,
+        thread_id: ThreadId,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_archived(thread_id, archived, cx);
+        if !archived {
+            self.in_flight_archives.remove(&thread_id);
+        }
     }
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {

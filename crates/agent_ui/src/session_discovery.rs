@@ -1,7 +1,8 @@
 use acp_thread::{AcpThread, AgentSessionListRequest};
+use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use futures::{
     FutureExt as _,
     future::{Either, Shared},
@@ -15,8 +16,12 @@ use workspace::PathList;
 
 use crate::{
     agent_connection_store::AgentConnectionStore,
+    archive_flag_store::{
+        ArchiveFlags, FlagKey, changed_locally_since, flag_store_for_host, flush_pending_writes,
+        local_change_count,
+    },
     thread_import::{SessionListOutcome, collect_importable_threads, list_sessions_for_project},
-    thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
+    thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
 
 /// The native agent keeps its threads on this machine, so only external agents are listed.
@@ -54,6 +59,7 @@ impl SessionDiscovery {
     pub(crate) fn refresh(
         &mut self,
         store: Entity<AgentConnectionStore>,
+        remote_connection: RemoteConnectionOptions,
         agent_ids: Vec<AgentId>,
         project_paths: PathList,
         cx: &mut App,
@@ -80,6 +86,7 @@ impl SessionDiscovery {
                         previous.await;
                     }
                     let agents_asked = agent_ids.len();
+                    let started_at = cx.update(|cx| local_change_count(cx));
                     let (metadata_loaded, list_tasks) = cx.update(|cx| {
                         let metadata_loaded =
                             ThreadMetadataStore::global(cx).read(cx).reload_task();
@@ -114,25 +121,64 @@ impl SessionDiscovery {
                         }
                     }
                     metadata_loaded.await;
-                    let added = cx.update(|cx| {
-                        let metadata = ThreadMetadataStore::global(cx);
-                        let known_sessions: HashSet<_> = metadata
-                            .read(cx)
-                            .entries()
-                            .filter_map(|thread| thread.session_id.clone())
-                            .collect();
-                        let threads = collect_importable_threads(sessions_by_agent, known_sessions);
-                        let added = threads.len();
-                        if !threads.is_empty() {
-                            metadata.update(cx, |metadata, cx| metadata.save_all(threads, cx));
+                    // Read after the listing, which can take seconds, so the flags are as fresh
+                    // as they can be when they are applied.
+                    let flags = cx
+                        .update(|cx| load_host_flags(&remote_connection, cx))
+                        .await;
+                    let flags = match flags {
+                        Ok(flags) => flags,
+                        Err(error) => {
+                            log::warn!("Not adding threads, archive flags unavailable: {error:#}");
+                            return DiscoveryResult {
+                                agents_asked,
+                                failures,
+                                flag_error: Some(first_line(&format!("{error:#}"))),
+                                ..DiscoveryResult::default()
+                            };
                         }
-                        added
-                    });
-                    DiscoveryResult {
-                        agents_asked,
-                        added,
-                        failures,
-                    }
+                    };
+                    let undated: HashSet<acp::SessionId> = sessions_by_agent
+                        .iter()
+                        .flat_map(|by_agent| &by_agent.sessions)
+                        .filter(|session| session.updated_at.is_none())
+                        .map(|session| session.session_id.clone())
+                        .collect();
+                    cx.update(|cx| {
+                        ThreadMetadataStore::global(cx).update(cx, |metadata, cx| {
+                            let flag_changes = known_flag_changes(
+                                metadata.entries().filter(|thread| {
+                                    !changed_locally_since(thread.thread_id, started_at, cx)
+                                }),
+                                &remote_connection,
+                                &flags,
+                            );
+                            for (thread_id, archived) in &flag_changes {
+                                metadata.apply_host_archive_flag(*thread_id, *archived, cx);
+                            }
+                            let known_sessions: HashSet<_> = metadata
+                                .entries()
+                                .filter_map(|thread| thread.session_id.clone())
+                                .collect();
+                            let mut threads =
+                                collect_importable_threads(sessions_by_agent, known_sessions);
+                            set_arrival_state(&mut threads, &flags, &undated, Utc::now());
+                            let added = threads.len();
+                            let added_archived =
+                                threads.iter().filter(|thread| thread.archived).count();
+                            if !threads.is_empty() {
+                                metadata.save_all(threads, cx);
+                            }
+                            DiscoveryResult {
+                                agents_asked,
+                                added,
+                                added_archived,
+                                flag_changes: flag_changes.len(),
+                                failures,
+                                flag_error: None,
+                            }
+                        })
+                    })
                 }
             })
             .shared();
@@ -145,23 +191,138 @@ impl SessionDiscovery {
     }
 }
 
+/// This machine's changes go to the host first, so that the file then holds the newest flag
+/// from either machine.
+fn load_host_flags(
+    remote_connection: &RemoteConnectionOptions,
+    cx: &mut App,
+) -> Task<anyhow::Result<ArchiveFlags>> {
+    let flushed = flush_pending_writes(remote_connection, cx);
+    let flag_store = flag_store_for_host(remote_connection, cx);
+    cx.spawn(async move |cx| {
+        flushed.await?;
+        let flag_store = flag_store.context("the host is not connected")?;
+        cx.update(|cx| flag_store.load(cx)).await
+    })
+}
+
+fn known_flag_changes<'a>(
+    threads: impl IntoIterator<Item = &'a ThreadMetadata>,
+    remote_connection: &RemoteConnectionOptions,
+    flags: &ArchiveFlags,
+) -> Vec<(ThreadId, bool)> {
+    threads
+        .into_iter()
+        .filter(|thread| thread.matches_remote_connection(Some(remote_connection)))
+        .filter_map(|thread| {
+            let flag = flags.get(&FlagKey {
+                agent_id: thread.agent_id.clone(),
+                session_id: thread.session_id.clone()?,
+            })?;
+            (flag.archived != thread.archived).then_some((thread.thread_id, flag.archived))
+        })
+        .collect()
+}
+
+const RECENT_DAYS: i64 = 14;
+const RECENT_PER_PROJECT: usize = 5;
+
+/// A session with a flag in the host's file takes it. Of the others, the few most recent of each
+/// project arrive active, as when the sidebar first migrated threads; the rest, and sessions
+/// whose agent gives no time, arrive archived.
+pub(crate) fn set_arrival_state(
+    threads: &mut [ThreadMetadata],
+    flags: &ArchiveFlags,
+    undated: &HashSet<acp::SessionId>,
+    now: DateTime<Utc>,
+) {
+    let mut recent_by_project: HashMap<PathList, Vec<&mut ThreadMetadata>> = HashMap::default();
+    for thread in threads {
+        let Some(session_id) = thread.session_id.clone() else {
+            thread.archived = true;
+            continue;
+        };
+        let flag = flags.get(&FlagKey {
+            agent_id: thread.agent_id.clone(),
+            session_id: session_id.clone(),
+        });
+        if let Some(flag) = flag {
+            thread.archived = flag.archived;
+            continue;
+        }
+        thread.archived = true;
+        let is_recent = !undated.contains(&session_id)
+            && now.signed_duration_since(thread.updated_at) <= chrono::Duration::days(RECENT_DAYS);
+        if is_recent {
+            recent_by_project
+                .entry(thread.worktree_paths.folder_path_list().clone())
+                .or_default()
+                .push(thread);
+        }
+    }
+    for threads in recent_by_project.values_mut() {
+        threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
+        for thread in threads.iter_mut().take(RECENT_PER_PROJECT) {
+            thread.archived = false;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiscoveryResult {
     pub(crate) agents_asked: usize,
     pub(crate) added: usize,
+    pub(crate) added_archived: usize,
+    /// Known threads moved to or from the archive because another machine did.
+    pub(crate) flag_changes: usize,
     pub(crate) failures: Vec<SharedString>,
+    /// Set when no thread was added because the host's archive flags could not be read.
+    pub(crate) flag_error: Option<SharedString>,
+}
+
+impl DiscoveryResult {
+    pub(crate) fn has_failures(&self) -> bool {
+        !self.failures.is_empty() || self.flag_error.is_some()
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 pub(crate) fn refresh_notice(result: &DiscoveryResult) -> String {
-    let mut notice = match (result.agents_asked, result.added) {
-        (0, _) => {
+    let mut notice = match (result.agents_asked, &result.flag_error, result.added) {
+        (0, _, _) => {
             "No agent to ask yet: select the agent whose threads are on this host, then refresh."
                 .to_string()
         }
-        (_, 0) => "No new threads.".to_string(),
-        (_, 1) => "Added 1 thread to the archive.".to_string(),
-        (_, added) => format!("Added {added} threads to the archive."),
+        (_, Some(error), _) => format!("No threads added: {error}"),
+        (_, None, 0) => "No new threads.".to_string(),
+        (_, None, added) if result.added_archived == 0 => {
+            format!("Added {}.", plural(added, "thread"))
+        }
+        (_, None, added) if result.added_archived == added => {
+            format!("Added {} to the archive.", plural(added, "thread"))
+        }
+        (_, None, added) => format!(
+            "Added {}, {} of them to the archive.",
+            plural(added, "thread"),
+            result.added_archived
+        ),
     };
+    if !notice.ends_with(['.', '…']) {
+        notice.push('.');
+    }
+    if result.flag_changes > 0 {
+        notice.push_str(&format!(
+            " Archived or restored {} as another machine did.",
+            plural(result.flag_changes, "thread")
+        ));
+    }
     if !result.failures.is_empty() {
         notice.push_str(" Could not list threads of ");
         notice.push_str(&result.failures.join("; "));
@@ -176,8 +337,12 @@ const FAILURE_MAX_CHARS: usize = 120;
 
 /// The listing logs the full error; a crashed agent's stderr can run to many lines.
 fn failure_line(agent_id: &AgentId, error: &str) -> SharedString {
-    let first_line = error.lines().next().unwrap_or_default();
-    util::truncate_and_trailoff(&format!("{agent_id}: {first_line}"), FAILURE_MAX_CHARS).into()
+    first_line(&format!("{agent_id}: {error}"))
+}
+
+fn first_line(text: &str) -> SharedString {
+    let first_line = text.lines().next().unwrap_or_default();
+    util::truncate_and_trailoff(first_line, FAILURE_MAX_CHARS).into()
 }
 
 pub(crate) const CONTINUED_ELSEWHERE: &str = "This thread was continued on another machine, and sending here would lose those messages. Start a new thread to go on.";
@@ -247,7 +412,10 @@ pub(crate) fn host_updated_at(
 mod tests {
     use super::*;
     use crate::{
-        Agent, AgentPanel, test_support::StubAgentServer, thread_metadata_store::ThreadId,
+        Agent, AgentPanel,
+        archive_flag_store::fake::{FakeFlagStore, use_fake_flag_store},
+        test_support::StubAgentServer,
+        thread_metadata_store::ThreadMetadataStoreEvent,
     };
     use acp_thread::{AgentSessionInfo, StubAgentConnection};
     use agent_client_protocol::v2::schema as acp;
@@ -276,6 +444,7 @@ mod tests {
         cx.update(|cx| {
             agent::ThreadStore::init_global(cx);
             ThreadMetadataStore::init_global(cx);
+            use_fake_flag_store(Rc::default(), cx);
         });
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
@@ -431,6 +600,7 @@ mod tests {
             agent::ThreadStore::init_global(cx);
             ThreadMetadataStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
+            use_fake_flag_store(Rc::default(), cx);
         });
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
@@ -736,6 +906,7 @@ mod tests {
             .update(|cx| {
                 discovery.refresh(
                     store.clone(),
+                    mock_host(1),
                     vec![AgentId::new("agent-a")],
                     PathList::new(&[Path::new("/project")]),
                     cx,
@@ -764,6 +935,7 @@ mod tests {
             .update(|cx| {
                 discovery.refresh(
                     store,
+                    mock_host(1),
                     vec![AgentId::new("agent-a")],
                     PathList::new(&[Path::new("/project")]),
                     cx,
@@ -804,6 +976,7 @@ mod tests {
             .update(|cx| {
                 discovery.refresh(
                     store,
+                    mock_host(1),
                     vec![
                         AgentId::new("no-list"),
                         AgentId::new("failing"),
@@ -828,24 +1001,353 @@ mod tests {
 
     #[test]
     fn test_refresh_notice_says_what_was_found() {
-        let notice = |agents_asked, added, failures: &[&str]| {
+        let notice = |agents_asked, added, added_archived, failures: &[&str]| {
             refresh_notice(&DiscoveryResult {
                 agents_asked,
                 added,
+                added_archived,
                 failures: failures.iter().map(|failure| (*failure).into()).collect(),
+                ..DiscoveryResult::default()
             })
         };
         assert_eq!(
-            notice(0, 0, &[]),
+            notice(0, 0, 0, &[]),
             "No agent to ask yet: select the agent whose threads are on this host, then refresh."
         );
-        assert_eq!(notice(1, 0, &[]), "No new threads.");
-        assert_eq!(notice(1, 1, &[]), "Added 1 thread to the archive.");
-        assert_eq!(notice(2, 3, &[]), "Added 3 threads to the archive.");
+        assert_eq!(notice(1, 0, 0, &[]), "No new threads.");
+        assert_eq!(notice(1, 1, 1, &[]), "Added 1 thread to the archive.");
+        assert_eq!(notice(2, 3, 3, &[]), "Added 3 threads to the archive.");
+        assert_eq!(notice(2, 1, 0, &[]), "Added 1 thread.");
         assert_eq!(
-            notice(2, 0, &["codex: unreachable", "claude: timed out"]),
+            notice(2, 3, 2, &[]),
+            "Added 3 threads, 2 of them to the archive."
+        );
+        assert_eq!(
+            notice(2, 0, 0, &["codex: unreachable", "claude: timed out"]),
             "No new threads. Could not list threads of codex: unreachable; claude: timed out."
         );
+        assert_eq!(
+            refresh_notice(&DiscoveryResult {
+                agents_asked: 1,
+                flag_error: Some("the host is not connected".into()),
+                ..DiscoveryResult::default()
+            }),
+            "No threads added: the host is not connected."
+        );
+        assert_eq!(
+            refresh_notice(&DiscoveryResult {
+                agents_asked: 1,
+                flag_changes: 2,
+                ..DiscoveryResult::default()
+            }),
+            "No new threads. Archived or restored 2 threads as another machine did."
+        );
+    }
+
+    fn dated_session(id: &str, folder: &str, age_days: i64) -> AgentSessionInfo {
+        AgentSessionInfo {
+            updated_at: Some(chrono::Utc::now() - chrono::Duration::days(age_days)),
+            ..session(id, folder)
+        }
+    }
+
+    fn save_rows(rows: Vec<ThreadMetadata>, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |metadata, cx| metadata.save_all(rows, cx))
+        });
+        cx.run_until_parked();
+    }
+
+    async fn refresh_once(
+        store: Entity<AgentConnectionStore>,
+        cx: &mut TestAppContext,
+    ) -> DiscoveryResult {
+        let mut discovery = SessionDiscovery::default();
+        cx.update(|cx| {
+            discovery.refresh(
+                store,
+                mock_host(1),
+                vec![AgentId::new("agent-a")],
+                PathList::new(&[Path::new("/project")]),
+                cx,
+            )
+        })
+        .await
+    }
+
+    #[gpui::test]
+    async fn test_refresh_adds_nothing_while_the_flag_file_is_unreadable(cx: &mut TestAppContext) {
+        let store = setup_store(cx).await;
+        let flags = Rc::new(FakeFlagStore::default());
+        flags.push_line("agent-a", "known", true);
+        flags.fail_reads.set(true);
+        cx.update(|cx| use_fake_flag_store(flags.clone(), cx));
+        save_rows(vec![thread_row("known", "agent-a", Some(mock_host(1)))], cx);
+        connect(
+            &store,
+            "agent-a",
+            StubAgentConnection::new().with_listed_sessions(vec![
+                session("known", "/project"),
+                dated_session("new", "/project", 0),
+            ]),
+            cx,
+        );
+        cx.run_until_parked();
+
+        let result = refresh_once(store, cx).await;
+
+        assert_eq!(
+            known_sessions(cx),
+            vec![("known".into(), "agent-a".into(), false)],
+            "no new row, and the known row keeps its state"
+        );
+        assert_eq!(result.added, 0);
+        assert!(result.flag_error.is_some());
+    }
+
+    #[gpui::test]
+    async fn test_refresh_takes_the_hosts_flags_without_archiving_worktrees_or_writing_back(
+        cx: &mut TestAppContext,
+    ) {
+        let store = setup_store(cx).await;
+        let flags = Rc::new(FakeFlagStore::default());
+        flags.push_line("agent-a", "known-active", false);
+        flags.push_line("agent-a", "known-active", true);
+        flags.push_line("agent-a", "known-archived", false);
+        flags.push_line("agent-a", "flagged-active", false);
+        flags.push_line("agent-a", "flagged-archived", true);
+        flags.push_line("agent-a", "other-host", true);
+        cx.update(|cx| use_fake_flag_store(flags.clone(), cx));
+        save_rows(
+            vec![
+                thread_row("known-active", "agent-a", Some(mock_host(1))),
+                ThreadMetadata {
+                    archived: true,
+                    ..thread_row("known-archived", "agent-a", Some(mock_host(1)))
+                },
+                thread_row("other-host", "agent-a", Some(mock_host(2))),
+            ],
+            cx,
+        );
+        connect(
+            &store,
+            "agent-a",
+            StubAgentConnection::new().with_listed_sessions(vec![
+                dated_session("flagged-active", "/project", 90),
+                dated_session("flagged-archived", "/project", 0),
+                dated_session("recent", "/project", 1),
+                dated_session("old", "/project", 30),
+                session("undated", "/project"),
+            ]),
+            cx,
+        );
+        cx.run_until_parked();
+        let archived_events = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            let archived_events = archived_events.clone();
+            cx.subscribe(
+                &ThreadMetadataStore::global(cx),
+                move |_, event: &ThreadMetadataStoreEvent, _| match event {
+                    ThreadMetadataStoreEvent::ThreadArchived(_) => {
+                        archived_events.set(archived_events.get() + 1)
+                    }
+                },
+            )
+        });
+
+        let result = refresh_once(store, cx).await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            known_sessions(cx),
+            vec![
+                ("flagged-active".into(), "agent-a".into(), false),
+                ("flagged-archived".into(), "agent-a".into(), true),
+                ("known-active".into(), "agent-a".into(), true),
+                ("known-archived".into(), "agent-a".into(), false),
+                ("old".into(), "agent-a".into(), true),
+                ("other-host".into(), "agent-a".into(), false),
+                ("recent".into(), "agent-a".into(), false),
+                ("undated".into(), "agent-a".into(), true),
+            ]
+        );
+        assert_eq!(result.added, 5);
+        assert_eq!(result.added_archived, 3);
+        assert_eq!(result.flag_changes, 2);
+        assert_eq!(
+            archived_events.get(),
+            0,
+            "a flag from the host is not a local archive"
+        );
+        assert_eq!(flags.write_attempts.get(), 0, "nothing is written back");
+    }
+
+    #[gpui::test]
+    async fn test_refresh_writes_this_machines_change_before_taking_the_hosts_flags(
+        cx: &mut TestAppContext,
+    ) {
+        let store = setup_store(cx).await;
+        let flags = Rc::new(FakeFlagStore::default());
+        flags.push_line("agent-a", "known", false);
+        cx.update(|cx| use_fake_flag_store(flags.clone(), cx));
+        let known = thread_row("known", "agent-a", Some(mock_host(1)));
+        let known_id = known.thread_id;
+        save_rows(vec![known], cx);
+        connect(
+            &store,
+            "agent-a",
+            StubAgentConnection::new()
+                .with_listed_sessions(vec![dated_session("new", "/project", 0)]),
+            cx,
+        );
+        cx.run_until_parked();
+        flags.fail_writes.set(true);
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx)
+                .update(cx, |metadata, cx| metadata.archive(known_id, None, cx))
+        });
+        cx.run_until_parked();
+
+        let blocked = refresh_once(store.clone(), cx).await;
+        assert!(blocked.flag_error.is_some());
+        assert_eq!(
+            known_sessions(cx),
+            vec![("known".into(), "agent-a".into(), true)]
+        );
+
+        flags.fail_writes.set(false);
+        let result = refresh_once(store, cx).await;
+        assert_eq!(result.flag_changes, 0);
+        assert_eq!(
+            known_sessions(cx),
+            vec![
+                ("known".into(), "agent-a".into(), true),
+                ("new".into(), "agent-a".into(), false),
+            ]
+        );
+        assert_eq!(
+            flags.lines().last(),
+            Some(&("agent-a".into(), "known".into(), true))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_refresh_takes_a_newer_change_of_another_machine_over_a_late_write(
+        cx: &mut TestAppContext,
+    ) {
+        let store = setup_store(cx).await;
+        let flags = Rc::new(FakeFlagStore::default());
+        cx.update(|cx| use_fake_flag_store(flags.clone(), cx));
+        let known = thread_row("known", "agent-a", Some(mock_host(1)));
+        let known_id = known.thread_id;
+        save_rows(vec![known], cx);
+        connect(
+            &store,
+            "agent-a",
+            StubAgentConnection::new().with_listed_sessions(Vec::new()),
+            cx,
+        );
+        cx.run_until_parked();
+        flags.fail_writes.set(true);
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx)
+                .update(cx, |metadata, cx| metadata.archive(known_id, None, cx))
+        });
+        cx.run_until_parked();
+        // Change times come from the wall clock, which executor timers do not move.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        flags.push_line("agent-a", "known", false);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        flags.fail_writes.set(false);
+
+        let result = refresh_once(store, cx).await;
+
+        assert_eq!(
+            flags.lines().last(),
+            Some(&("agent-a".into(), "known".into(), true)),
+            "this machine's change is written late"
+        );
+        assert_eq!(result.flag_changes, 1);
+        assert_eq!(
+            known_sessions(cx),
+            vec![("known".into(), "agent-a".into(), false)]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_refresh_keeps_an_archive_made_while_it_read_the_hosts_flags(
+        cx: &mut TestAppContext,
+    ) {
+        let store = setup_store(cx).await;
+        let flags = Rc::new(FakeFlagStore::default());
+        flags.push_line("agent-a", "known", false);
+        cx.update(|cx| use_fake_flag_store(flags.clone(), cx));
+        let known = thread_row("known", "agent-a", Some(mock_host(1)));
+        let known_id = known.thread_id;
+        save_rows(vec![known], cx);
+        connect(
+            &store,
+            "agent-a",
+            StubAgentConnection::new().with_listed_sessions(Vec::new()),
+            cx,
+        );
+        cx.run_until_parked();
+        let (release_read, held_read) = futures::channel::oneshot::channel();
+        *flags.held_read.borrow_mut() = Some(held_read);
+
+        let mut discovery = SessionDiscovery::default();
+        let refresh = cx.update(|cx| {
+            discovery.refresh(
+                store,
+                mock_host(1),
+                vec![AgentId::new("agent-a")],
+                PathList::new(&[Path::new("/project")]),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(flags.held_read.borrow().is_none(), "the read has started");
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx)
+                .update(cx, |metadata, cx| metadata.archive(known_id, None, cx))
+        });
+        cx.run_until_parked();
+        release_read.send(()).ok();
+        let result = refresh.await;
+
+        assert_eq!(result.flag_changes, 0);
+        assert_eq!(
+            known_sessions(cx),
+            vec![("known".into(), "agent-a".into(), true)]
+        );
+    }
+
+    #[test]
+    fn test_set_arrival_state_keeps_the_five_most_recent_per_project_active() {
+        let now = chrono::Utc::now();
+        let row = |id: &str, folder: &str, age_hours: i64| ThreadMetadata {
+            updated_at: now - chrono::Duration::hours(age_hours),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(folder)])),
+            ..thread_row(id, "agent-a", Some(mock_host(1)))
+        };
+        let mut threads = (0..6)
+            .map(|age| row(&format!("a{age}"), "/a", age))
+            .chain([row("b0", "/b", 0)])
+            .collect::<Vec<_>>();
+
+        set_arrival_state(
+            &mut threads,
+            &ArchiveFlags::default(),
+            &HashSet::default(),
+            now,
+        );
+
+        let archived = threads
+            .iter()
+            .filter(|thread| thread.archived)
+            .filter_map(|thread| Some(thread.session_id.as_ref()?.0.to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(archived, vec!["a5".to_string()]);
     }
 
     #[test]
@@ -877,12 +1379,14 @@ mod tests {
         let (first, second) = cx.update(|cx| {
             let first = discovery.refresh(
                 store.clone(),
+                mock_host(1),
                 vec![AgentId::new("agent-a")],
                 PathList::new(&[Path::new("/project")]),
                 cx,
             );
             let second = discovery.refresh(
                 store,
+                mock_host(1),
                 vec![AgentId::new("agent-a")],
                 PathList::new(&[Path::new("/project"), Path::new("/other")]),
                 cx,
@@ -912,11 +1416,18 @@ mod tests {
             let paths = PathList::new(&[Path::new("/project")]);
             let first = discovery.refresh(
                 store.clone(),
+                mock_host(1),
                 vec![AgentId::new("agent-a")],
                 paths.clone(),
                 cx,
             );
-            let second = discovery.refresh(store, vec![AgentId::new("agent-a")], paths, cx);
+            let second = discovery.refresh(
+                store,
+                mock_host(1),
+                vec![AgentId::new("agent-a")],
+                paths,
+                cx,
+            );
             (first, second)
         });
         futures::join!(first, second);

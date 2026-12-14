@@ -1743,9 +1743,7 @@ impl AgentPanel {
                     workspace::notifications::NotificationId::unique::<RefreshThreadsNotice>(),
                     message,
                 );
-                let has_failures = result
-                    .as_ref()
-                    .is_some_and(|result| !result.failures.is_empty());
+                let has_failures = result.as_ref().is_some_and(DiscoveryResult::has_failures);
                 workspace.show_toast(
                     if has_failures {
                         toast
@@ -1787,6 +1785,7 @@ impl AgentPanel {
                 );
                 this.session_discovery.refresh(
                     this.connection_store.clone(),
+                    remote_connection,
                     agent_ids,
                     project_paths,
                     cx,
