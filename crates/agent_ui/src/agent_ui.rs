@@ -22,6 +22,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+mod session_discovery;
 mod system_notifications;
 mod terminal_codegen;
 mod terminal_inline_assistant;
@@ -399,6 +400,8 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Adds the remote project's agent threads that this machine does not know yet, archived.
+        RefreshThreads,
     ]
 );
 

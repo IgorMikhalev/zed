@@ -39,6 +39,9 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::session_discovery::{
+    DiscoveryResult, SessionDiscovery, agents_to_discover, refresh_notice,
+};
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -51,9 +54,9 @@ use crate::{
 };
 use crate::{
     AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RefreshThreads,
+    RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell,
+    ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -478,6 +481,11 @@ pub fn init(cx: &mut App) {
                             panel.new_thread_with_workspace(Some(workspace), window, cx)
                         });
                         workspace.focus_panel::<AgentPanel>(window, cx);
+                    }
+                })
+                .register_action(|workspace, _: &RefreshThreads, _window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| panel.refresh_threads(cx));
                     }
                 })
                 .register_action(|workspace, _: &NewTerminalThread, window, cx| {
@@ -1246,6 +1254,8 @@ pub struct AgentPanel {
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
+    session_discovery: SessionDiscovery,
+    _discovery_subscriptions: Vec<Subscription>,
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
     persist_selected_agent_task: Task<()>,
@@ -1264,6 +1274,8 @@ pub struct AgentPanel {
 
     is_active: bool,
 }
+
+pub(crate) struct RefreshThreadsNotice;
 
 impl AgentPanel {
     fn serialize(&mut self, cx: &mut App) {
@@ -1612,7 +1624,7 @@ impl AgentPanel {
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
         let _project_subscription =
-            cx.subscribe(&project, |this, _project, event, cx| match event {
+            cx.subscribe(&project, |this, project, event, cx| match event {
                 project::Event::WorktreeAdded(_)
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
@@ -1620,10 +1632,33 @@ impl AgentPanel {
                     this.ensure_native_agent_connection(cx);
                     this.update_thread_work_dirs(cx);
                     this.persist_all_terminal_metadata(cx);
+                    if let project::Event::WorktreeAdded(worktree_id) = event
+                        && project
+                            .read(cx)
+                            .worktree_for_id(*worktree_id, cx)
+                            .is_some_and(|worktree| worktree.read(cx).is_visible())
+                    {
+                        this.discover_threads(cx).detach_and_log_err(cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
             });
+        let mut _discovery_subscriptions = Vec::new();
+        if let Some(client) = project.read(cx).remote_client() {
+            _discovery_subscriptions.push(cx.subscribe(&client, |this, _client, event, cx| {
+                if matches!(event, remote::RemoteClientEvent::Reconnected) {
+                    this.discover_threads(cx).detach_and_log_err(cx);
+                }
+            }));
+            // The host reports its agents only after connecting; until then none can be listed.
+            _discovery_subscriptions.push(cx.subscribe(
+                &project.read(cx).agent_server_store().clone(),
+                |this, _store, _: &project::agent_server_store::AgentServersUpdated, cx| {
+                    this.discover_threads(cx).detach_and_log_err(cx);
+                },
+            ));
+        }
 
         let _thread_metadata_store_subscription = cx.subscribe(
             &ThreadMetadataStore::global(cx),
@@ -1644,7 +1679,7 @@ impl AgentPanel {
         })
         .detach();
 
-        let panel = Self {
+        let mut panel = Self {
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -1668,6 +1703,8 @@ impl AgentPanel {
 
             _extension_subscription: extension_subscription,
             _project_subscription,
+            session_discovery: SessionDiscovery::default(),
+            _discovery_subscriptions,
             zoomed: false,
             pending_serialization: None,
             new_user_onboarding: onboarding,
@@ -1687,7 +1724,76 @@ impl AgentPanel {
         };
 
         panel.ensure_native_agent_connection(cx);
+        panel.discover_threads(cx).detach_and_log_err(cx);
         panel
+    }
+
+    /// Unlike discovery on open and reconnect, says what it found.
+    pub fn refresh_threads(&mut self, cx: &mut Context<Self>) {
+        let discovery = self.discover_threads(cx);
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            let result = discovery.await?;
+            workspace.update(cx, |workspace, cx| {
+                let message = result.as_ref().map_or_else(
+                    || "Refresh Threads works on remote projects only.".to_string(),
+                    refresh_notice,
+                );
+                let toast = workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<RefreshThreadsNotice>(),
+                    message,
+                );
+                let has_failures = result
+                    .as_ref()
+                    .is_some_and(|result| !result.failures.is_empty());
+                workspace.show_toast(
+                    if has_failures {
+                        toast
+                    } else {
+                        toast.autohide()
+                    },
+                    cx,
+                );
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn discover_threads(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<DiscoveryResult>>> {
+        let project = self.project.read(cx);
+        if project.visible_worktrees(cx).next().is_none() {
+            return Task::ready(Ok(None));
+        }
+        let Some(remote_connection) = project.remote_connection_options(cx).cloned() else {
+            return Task::ready(Ok(None));
+        };
+        let metadata_loaded = ThreadMetadataStore::global(cx).read(cx).reload_task();
+        cx.spawn(async move |this, cx| {
+            metadata_loaded.await;
+            let refresh = this.update(cx, |this, cx| {
+                let project_paths = this
+                    .project
+                    .read(cx)
+                    .worktree_paths(cx)
+                    .folder_path_list()
+                    .clone();
+                let agent_ids = agents_to_discover(
+                    ThreadMetadataStore::global(cx).read(cx).entries(),
+                    &remote_connection,
+                    this.selected_agent(cx).id(),
+                );
+                this.session_discovery.refresh(
+                    this.connection_store.clone(),
+                    agent_ids,
+                    project_paths,
+                    cx,
+                )
+            })?;
+            anyhow::Ok(Some(refresh.await))
+        })
     }
 
     pub fn toggle_focus(
