@@ -652,7 +652,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         workspace.set_panels_task(panels_task);
         register_actions(app_state.clone(), workspace, window, cx);
 
-        if !workspace.has_active_modal(window, cx) {
+        if !workspace.is_in_background() && !workspace.has_active_modal(window, cx) {
             workspace.focus_handle(cx).focus(window, cx);
         }
     })

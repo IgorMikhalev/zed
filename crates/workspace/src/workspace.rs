@@ -5121,7 +5121,9 @@ impl Workspace {
             .detach();
         self.panes.push(pane.clone());
 
-        window.focus(&pane.focus_handle(cx), cx);
+        if !self.is_in_background() {
+            window.focus(&pane.focus_handle(cx), cx);
+        }
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
@@ -6966,6 +6968,12 @@ impl Workspace {
         }
     }
 
+    /// Whether the window shows another workspace. Focusing this one would then
+    /// lose the focus at the next frame, as nothing of it is drawn.
+    pub fn is_in_background(&self) -> bool {
+        !self.owns_window_chrome()
+    }
+
     fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
         if !self.owns_window_chrome() {
             return;
@@ -7967,7 +7975,7 @@ impl Workspace {
         } else if removing_active_pane {
             let fallback_pane = self.panes.last().unwrap().clone();
             self.set_active_pane(&fallback_pane, window, cx);
-            if !self.has_active_modal(window, cx) {
+            if !self.has_active_modal(window, cx) && !self.is_in_background() {
                 fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
             }
         }
@@ -8281,7 +8289,9 @@ impl Workspace {
 
                     if let Some(active_pane) = active_pane {
                         workspace.set_active_pane(&active_pane, window, cx);
-                        cx.focus_self(window);
+                        if !workspace.is_in_background() {
+                            cx.focus_self(window);
+                        }
                     } else {
                         workspace.set_active_pane(&workspace.center.first_pane(), window, cx);
                     }
@@ -8327,7 +8337,8 @@ impl Workspace {
                         }
                     }
                     if let Some(item) = kept_item_in_use {
-                        workspace.activate_item(item.as_ref(), true, true, window, cx);
+                        let focus_item = !workspace.is_in_background();
+                        workspace.activate_item(item.as_ref(), true, focus_item, window, cx);
                     }
                 }
 
@@ -12121,6 +12132,7 @@ pub fn open_remote_project_with_new_connection(
             serialized_workspace,
             app_state,
             window,
+            OpenMode::Activate,
             None,
             None,
             cx,
@@ -12151,11 +12163,43 @@ pub fn open_remote_project_with_existing_connection(
             serialized_workspace,
             app_state,
             window,
+            OpenMode::Activate,
             provisional_project_group_key,
             source_workspace,
             cx,
         )
         .await
+    })
+}
+
+/// Adds the project to `window` without activating it. The window stays where
+/// it is, and so does its focus, except that a restored item can take it.
+pub fn add_remote_project_with_existing_connection(
+    connection_options: RemoteConnectionOptions,
+    project: Entity<Project>,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Task<Result<Entity<Workspace>>> {
+    cx.spawn(async move |cx| {
+        let (workspace_id, serialized_workspace) =
+            deserialize_remote_project(connection_options, paths.clone(), cx).await?;
+
+        let (workspace, _items) = open_remote_project_inner(
+            project,
+            paths,
+            workspace_id,
+            serialized_workspace,
+            app_state,
+            window,
+            OpenMode::Add,
+            None,
+            None,
+            cx,
+        )
+        .await?;
+        Ok(workspace)
     })
 }
 
@@ -12166,6 +12210,7 @@ async fn open_remote_project_inner(
     serialized_workspace: Option<SerializedWorkspace>,
     app_state: Arc<AppState>,
     window: WindowHandle<MultiWorkspace>,
+    open_mode: OpenMode,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
     cx: &mut AsyncApp,
@@ -12193,7 +12238,9 @@ async fn open_remote_project_inner(
         return Err(project_path_errors.pop().context("no paths given")?);
     }
 
+    let in_background = open_mode == OpenMode::Add;
     let workspace = window.update(cx, |multi_workspace, window, cx| {
+        let focused = window.focused(cx);
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(
                 Some(workspace_id),
@@ -12211,7 +12258,13 @@ async fn open_remote_project_inner(
             workspace
         });
 
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
+        if in_background {
+            multi_workspace.add(new_workspace.clone(), window, cx);
+            // A new workspace takes the focus, even one that is not shown.
+            if let Some(focused) = focused {
+                focused.focus(window, cx);
+            }
+        } else if let Some(project_group_key) = provisional_project_group_key.clone() {
             multi_workspace.activate_provisional_workspace(
                 new_workspace.clone(),
                 project_group_key,
@@ -12249,7 +12302,9 @@ async fn open_remote_project_inner(
 
     let items = window
         .update(cx, |_, window, cx| {
-            window.activate_window();
+            if !in_background {
+                window.activate_window();
+            }
             workspace.update(cx, |workspace, cx| {
                 open_items(
                     workspace,
@@ -12262,7 +12317,8 @@ async fn open_remote_project_inner(
         })?
         .await?;
 
-    if project_path_errors.is_empty()
+    if !in_background
+        && project_path_errors.is_empty()
         && items.iter().all(Option::is_none)
         && let Ok(task) = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.open_readme(window, cx))

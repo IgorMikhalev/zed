@@ -17,9 +17,13 @@ use collections::HashMap;
 use futures::{FutureExt, StreamExt};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AsyncApp, Context, Entity, Focusable as _, Global, TaskExt, Window, WindowHandle};
+use gpui::{
+    App, AsyncApp, Context, Entity, FocusHandle, Focusable as _, FutureExt as _, Global, TaskExt,
+    Window, WindowHandle,
+};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
+use project::Project;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
 use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
@@ -743,8 +747,13 @@ async fn handle_agent_thread_request(
     let request = serde_json::from_str(request).context("invalid agent thread request")?;
     match request {
         AgentThreadRequest::Create(request) => {
-            let (window, workspace) =
-                workspace_for_background_thread(&request.project, app_state, cx).await?;
+            let (window, workspace) = match &request.host {
+                Some(host) => {
+                    remote_workspace_for_background_thread(&request.project, host, app_state, cx)
+                        .await?
+                }
+                None => workspace_for_background_thread(&request.project, app_state, cx).await?,
+            };
             let thread =
                 thread_dispatch::create_thread_in_background(workspace, window, request, cx)
                     .await?;
@@ -757,9 +766,44 @@ async fn handle_agent_thread_request(
 /// meanwhile would open it a second time. Requests for other projects do not
 /// wait for it.
 #[derive(Default)]
-struct BackgroundWorkspaceLocks(HashMap<PathBuf, Arc<futures::lock::Mutex<()>>>);
+struct BackgroundWorkspaceLocks(HashMap<(Option<String>, PathBuf), Arc<futures::lock::Mutex<()>>>);
 
 impl Global for BackgroundWorkspaceLocks {}
+
+const HOST_PATH_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn background_workspace_lock(
+    host: Option<&str>,
+    project: &Path,
+    cx: &mut AsyncApp,
+) -> Arc<futures::lock::Mutex<()>> {
+    cx.update(|cx| {
+        cx.default_global::<BackgroundWorkspaceLocks>()
+            .0
+            .entry((host.map(str::to_string), project.to_path_buf()))
+            .or_default()
+            .clone()
+    })
+}
+
+/// A workspace opened in the background can still hold the focus it took when it
+/// was created; a focus the user moved meanwhile stays where they put it.
+fn return_focus(
+    focused: Option<FocusHandle>,
+    window: WindowHandle<MultiWorkspace>,
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncApp,
+) {
+    if let Some(focused) = focused {
+        window
+            .update(cx, |_, window, cx| {
+                if workspace.focus_handle(cx).is_focused(window) {
+                    focused.focus(window, cx);
+                }
+            })
+            .log_err();
+    }
+}
 
 /// The workspace of the local project rooted at `project`. One that is not
 /// open is added to a window without becoming its active workspace; only
@@ -769,13 +813,7 @@ async fn workspace_for_background_thread(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
-    let lock = cx.update(|cx| {
-        cx.default_global::<BackgroundWorkspaceLocks>()
-            .0
-            .entry(project.to_path_buf())
-            .or_default()
-            .clone()
-    });
+    let lock = background_workspace_lock(None, project, cx);
     let _opening = lock.lock().await;
     anyhow::ensure!(
         project.is_absolute(),
@@ -868,18 +906,153 @@ async fn workspace_for_background_thread(
             )
         })
         .await?;
-    // Restoring its items, the workspace can take the focus once more; a
-    // focus the user moved meanwhile stays where they put it.
-    if let Some(focused) = focused {
-        window
-            .update(cx, |_, window, cx| {
-                if workspace.focus_handle(cx).is_focused(window) {
-                    focused.focus(window, cx);
-                }
-            })
-            .log_err();
-    }
+    return_focus(focused, window, &workspace, cx);
     Ok((window, workspace))
+}
+
+/// The workspace of the project rooted at `project` on the ssh host `host`. One
+/// that is not open is added to the window of another project on that host,
+/// without becoming its active workspace. Connecting can ask for a password, so
+/// only a host Zed is connected to will do. While a lost connection comes back,
+/// requests to the host wait without an end, so that does not count.
+async fn remote_workspace_for_background_thread(
+    project: &Path,
+    host: &str,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let lock = background_workspace_lock(Some(host), project, cx);
+    let _opening = lock.lock().await;
+    let not_connected =
+        || format!("Zed is not connected to {host}: open a project on {host} in Zed once");
+
+    let path_list = PathList::new(&[project]);
+    let connection_state = |workspace: &Entity<Workspace>, cx: &App| {
+        workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .remote_connection_state(cx)
+    };
+    let on_host = cx.update(|cx| workspaces_on_host(host, cx));
+    let open = on_host.iter().find(|(_, workspace)| {
+        workspace.read_with(cx, |workspace, cx| {
+            PathList::new(&workspace.root_paths(cx)) == path_list
+        })
+    });
+    if let Some((window, workspace)) = open {
+        match cx.update(|cx| connection_state(workspace, cx)) {
+            Some(remote::ConnectionState::Connected) => {}
+            None | Some(remote::ConnectionState::Disconnected) => anyhow::bail!(
+                "the project {project:?} is open in Zed, but its connection to {host} is down: \
+                 reconnect it there"
+            ),
+            Some(_) => anyhow::bail!(
+                "the connection of Zed to {host} is interrupted: try again in a moment"
+            ),
+        }
+        return Ok((*window, workspace.clone()));
+    }
+
+    let (window, neighbor) = cx
+        .update(|cx| {
+            on_host.into_iter().find(|(_, workspace)| {
+                connection_state(workspace, cx) == Some(remote::ConnectionState::Connected)
+            })
+        })
+        .with_context(not_connected)?;
+    let neighbor_project = neighbor.read_with(cx, |workspace, _| workspace.project().clone());
+    let is_folder = neighbor_project
+        .read_with(cx, |neighbor_project, cx| {
+            neighbor_project.host_path_is_dir(project, cx)
+        })
+        .with_context(not_connected)?
+        .with_timeout(HOST_PATH_TIMEOUT, cx.background_executor())
+        .await
+        .map_err(|_| anyhow!("{host} did not answer"))??;
+    anyhow::ensure!(
+        is_folder == Some(true),
+        "the project path {project:?} on {host} is not a folder"
+    );
+
+    // Zed finds a live connection by all its options, so they come from a
+    // project that uses it.
+    let connection_options = neighbor_project
+        .read_with(cx, |project, cx| {
+            project.remote_connection_options(cx).cloned()
+        })
+        .filter(|options| cx.update(|cx| remote::has_active_connection(options, cx)))
+        .with_context(not_connected)?;
+    let remote_client = cx
+        .update(|cx| remote_connection::connect_reusing_pool(connection_options.clone(), cx))
+        .await?
+        .with_context(not_connected)?;
+    let remote_project = cx.update(|cx| {
+        Project::remote(
+            remote_client,
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            true,
+            cx,
+        )
+    });
+
+    let focused = window
+        .update(cx, |_, window, cx| window.focused(cx))
+        .ok()
+        .flatten();
+    let workspace = cx
+        .update(|cx| {
+            workspace::add_remote_project_with_existing_connection(
+                connection_options,
+                remote_project,
+                vec![project.to_path_buf()],
+                app_state,
+                window,
+                &mut cx.to_async(),
+            )
+        })
+        .await?;
+    return_focus(focused, window, &workspace, cx);
+    Ok((window, workspace))
+}
+
+fn workspaces_on_host(
+    host: &str,
+    cx: &App,
+) -> Vec<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .filter_map(|window| Some((window, window.read(cx).ok()?)))
+        .flat_map(|(window, multi_workspace)| {
+            multi_workspace
+                .workspaces()
+                .map(move |workspace| (window, workspace.clone()))
+        })
+        .filter(|(_, workspace)| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .remote_connection_options(cx)
+                .is_some_and(|options| is_ssh_host(options, host))
+        })
+        .collect()
+}
+
+/// Compares only the host: a saved connection also has options, such as a
+/// timeout, that its name does not tell.
+fn is_ssh_host(options: &RemoteConnectionOptions, host: &str) -> bool {
+    match options {
+        RemoteConnectionOptions::Ssh(options) => options.host.to_cow() == host,
+        #[cfg(test)]
+        RemoteConnectionOptions::Mock(_) => options.display_name() == host,
+        _ => false,
+    }
 }
 
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
@@ -1339,6 +1512,7 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
     use remote::SshConnectionOptions;
+    use remote_server::{HeadlessAppState, HeadlessProject};
     use rope::Rope;
     use serde_json::json;
     use session::Session;
@@ -3513,13 +3687,31 @@ mod tests {
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
             .unwrap();
 
+        // The user is typing in an editor, not just in its pane.
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                active_workspace.update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/project_a/file.txt")),
+                        workspace::OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
         let focused = |cx: &mut TestAppContext| {
             multi_workspace
                 .update(cx, |_, window, cx| window.focused(cx))
                 .unwrap()
         };
         let focused_before = focused(cx);
-        assert!(focused_before.is_some());
+        let pane_focus = active_workspace.read_with(cx, |workspace, cx| workspace.focus_handle(cx));
+        assert!(focused_before.is_some() && focused_before != Some(pane_focus));
 
         let background_workspace = |cx: &TestAppContext| {
             let app_state = app_state.clone();
@@ -3572,6 +3764,437 @@ mod tests {
         assert_eq!(
             workspace_again, workspace,
             "an open project should not get a second workspace"
+        );
+    }
+
+    /// Opens `/project_a` of a remote host that also has `/project_b`. The
+    /// connection reports `reported_options`, when given, as its options.
+    async fn open_remote_project_a(
+        reported_options: Option<SshConnectionOptions>,
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (WindowHandle<MultiWorkspace>, RemoteConnectionOptions) {
+        server_cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            HeadlessProject::init(cx);
+        });
+        let remote_fs = fs::FakeFs::new(server_cx.executor());
+        for project in [path!("/project_a"), path!("/project_b")] {
+            remote_fs
+                .insert_tree(project, json!({ "README.md": "content" }))
+                .await;
+        }
+        let (options, _session, connect_guard) = remote::RemoteClient::fake_server(cx, server_cx);
+        if let Some(reported_options) = reported_options {
+            cx.update(|cx| {
+                remote::MockConnection::report_connection_options(
+                    &options,
+                    RemoteConnectionOptions::Ssh(reported_options),
+                    cx,
+                )
+            });
+        }
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        let mut proxies = cx.update(|cx| remote::MockConnection::take_proxies(&options, cx));
+        server_cx
+            .spawn(|cx| async move {
+                let mut servers = Vec::new();
+                while let Some((to_client, from_client)) = proxies.next().await {
+                    servers.push(cx.update(|cx| {
+                        let session = remote::RemoteClient::proto_client_from_channels(
+                            from_client,
+                            to_client,
+                            cx,
+                            "server",
+                            false,
+                        );
+                        cx.new(|cx| {
+                            HeadlessProject::new(
+                                HeadlessAppState {
+                                    session,
+                                    fs: remote_fs.clone(),
+                                    http_client: Arc::new(http_client::BlockedHttpClient),
+                                    node_runtime: node_runtime::NodeRuntime::unavailable(),
+                                    languages: languages.clone(),
+                                    extension_host_proxy: Arc::new(
+                                        extension::ExtensionHostProxy::new(),
+                                    ),
+                                    startup_time: std::time::Instant::now(),
+                                },
+                                false,
+                                cx,
+                            )
+                        })
+                    }));
+                }
+            })
+            .detach();
+        drop(connect_guard);
+        let window = open_remote_project(
+            options.clone(),
+            vec![PathBuf::from(path!("/project_a"))],
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        (window, options)
+    }
+
+    #[gpui::test]
+    async fn test_remote_workspace_for_background_thread_finds_open_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        // The local disk has the same path, open in a window of its own.
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project_a"), json!({ "file.txt": "content" }))
+            .await;
+        open_workspace_file(
+            path!("/project_a"),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let local_window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+
+        // A saved connection has options the host's name alone does not tell.
+        let saved_connection = SshConnectionOptions {
+            host: "agent-vm".into(),
+            connection_timeout: Some(30),
+            nickname: Some("The VM".into()),
+            ..Default::default()
+        };
+        let (remote_window, _options) =
+            open_remote_project_a(Some(saved_connection), &app_state, cx, server_cx).await;
+        assert_ne!(remote_window.window_id(), local_window.window_id());
+
+        let (window, workspace) = remote_workspace_for_background_thread(
+            Path::new(path!("/project_a")),
+            "agent-vm",
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(window.window_id(), remote_window.window_id());
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.project().read(cx).is_via_remote_server());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_remote_workspace_for_background_thread_refuses_unconnected_host(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let saved_connection = SshConnectionOptions {
+            host: "agent-vm".into(),
+            ..Default::default()
+        };
+        let (window, _options) =
+            open_remote_project_a(Some(saved_connection), &app_state, cx, server_cx).await;
+
+        let error = remote_workspace_for_background_thread(
+            Path::new(path!("/project_a")),
+            "other-vm",
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("open a project on other-vm"),
+            "unexpected error: {error}"
+        );
+
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                let project = multi_workspace.workspace().read(cx).project().clone();
+                let remote_client = project.read(cx).remote_client().unwrap();
+                remote_client.update(cx, |remote_client, cx| {
+                    remote_client.force_server_not_running(cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let error = remote_workspace_for_background_thread(
+            Path::new(path!("/project_a")),
+            "agent-vm",
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("reconnect it"),
+            "a project whose connection is lost should not get a thread: {error}"
+        );
+
+        let error = remote_workspace_for_background_thread(
+            Path::new(path!("/project_b")),
+            "agent-vm",
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("open a project on agent-vm"),
+            "a lost connection should not be used for another project: {error}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_workspace_for_background_thread_opens_project_in_background(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        // A README would open in the new project if it were opened the usual way.
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.on_new_window = Some(settings::OnNewWindow::Readme);
+            });
+        });
+        let (multi_workspace, options) =
+            open_remote_project_a(None, &app_state, cx, server_cx).await;
+        let host = options.display_name();
+        let (active_workspace, workspaces_before) = multi_workspace
+            .read_with(cx, |multi_workspace, _| {
+                (
+                    multi_workspace.workspace().clone(),
+                    multi_workspace.workspaces().count(),
+                )
+            })
+            .unwrap();
+        let focused = |cx: &mut TestAppContext| {
+            multi_workspace
+                .update(cx, |_, window, cx| window.focused(cx))
+                .unwrap()
+        };
+        let focused_before = focused(cx);
+        assert!(focused_before.is_some());
+        // Another app is in front.
+        gpui::VisualTestContext::from_window(*multi_workspace, cx).deactivate_window();
+
+        let background_workspace = |cx: &TestAppContext| {
+            let app_state = app_state.clone();
+            let host = host.clone();
+            cx.spawn(|mut cx| async move {
+                remote_workspace_for_background_thread(
+                    Path::new(path!("/project_b")),
+                    &host,
+                    app_state,
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        // Requests that come at once share the workspace the first one opens.
+        let first = background_workspace(cx);
+        let second = background_workspace(cx);
+        let (window, workspace) = first.await.unwrap();
+        let (_, second_workspace) = second.await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(second_workspace, workspace);
+        assert_eq!(cx.windows().len(), 1, "no window should be opened");
+        assert_eq!(window.window_id(), multi_workspace.window_id());
+        assert_eq!(
+            focused(cx),
+            focused_before,
+            "the focus should stay where it was"
+        );
+        assert!(
+            cx.update(|cx| cx.active_window()).is_none(),
+            "Zed should not come to the front"
+        );
+        multi_workspace
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace.workspace(),
+                    &active_workspace,
+                    "the active workspace should stay the same"
+                );
+                assert_eq!(
+                    multi_workspace
+                        .workspaces()
+                        .filter(|held| *held == &workspace)
+                        .count(),
+                    1,
+                    "the window should hold the new workspace once"
+                );
+                assert_eq!(multi_workspace.workspaces().count(), workspaces_before + 1);
+                let workspace = workspace.read(cx);
+                assert!(workspace.project().read(cx).is_via_remote_server());
+                assert_eq!(
+                    PathList::new(&workspace.root_paths(cx)),
+                    PathList::new(&[Path::new(path!("/project_b"))])
+                );
+                assert_eq!(workspace.items(cx).count(), 0, "no README should be opened");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_remote_workspace_for_background_thread_refuses_missing_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (multi_workspace, options) =
+            open_remote_project_a(None, &app_state, cx, server_cx).await;
+
+        let workspaces = |cx: &TestAppContext| {
+            multi_workspace
+                .read_with(cx, |multi_workspace, _| {
+                    multi_workspace.workspaces().cloned().collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        let workspaces_before = workspaces(cx);
+
+        for not_a_project in [path!("/missing"), path!("/project_a/README.md")] {
+            let error = remote_workspace_for_background_thread(
+                Path::new(not_a_project),
+                &options.display_name(),
+                app_state.clone(),
+                &mut cx.to_async(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("is not a folder"),
+                "unexpected error for {not_a_project}: {error}"
+            );
+        }
+        cx.run_until_parked();
+        assert_eq!(workspaces(cx), workspaces_before);
+    }
+
+    #[gpui::test]
+    async fn test_background_workspace_restoring_its_items_leaves_focus(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        for project in [path!("/project_a"), path!("/project_b")] {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(project, json!({ "file.txt": "content" }))
+                .await;
+        }
+        let open_file = |workspace: &Entity<Workspace>,
+                         window: WindowHandle<MultiWorkspace>,
+                         path: &str,
+                         cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_abs_path(
+                            PathBuf::from(path),
+                            workspace::OpenOptions::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap()
+        };
+
+        // `/project_b` was open before, with a file.
+        open_workspace_file(
+            path!("/project_b"),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window_b = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let workspace_b = window_b
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        open_file(&workspace_b, window_b, path!("/project_b/file.txt"), cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        window_b
+            .update(cx, |_, window, cx| {
+                workspace_b.update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
+        drop(workspace_b);
+        window_b
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        open_workspace_file(
+            path!("/project_a"),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let active_workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        open_file(&active_workspace, window, path!("/project_a/file.txt"), cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let focused = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| window.focused(cx))
+                .unwrap()
+        };
+        let focused_before = focused(cx);
+        assert!(focused_before.is_some());
+
+        // Each frame drawn while the project opens can lose a focus it took.
+        let focus_changes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = window
+            .update(cx, |_, window, cx| {
+                let focus_changes = focus_changes.clone();
+                let pane = active_workspace.read(cx).active_pane().focus_handle(cx);
+                cx.on_focus(&pane, window, move |_, _, _| {
+                    focus_changes.borrow_mut().push("pane")
+                })
+            })
+            .unwrap();
+        let (_, workspace) = workspace_for_background_thread(
+            Path::new(path!("/project_b")),
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.items(cx).count(),
+                1,
+                "the file should be restored"
+            );
+        });
+        assert_eq!(focused(cx), focused_before);
+        assert!(
+            focus_changes.borrow().is_empty(),
+            "the focus should not leave the editor in between"
         );
     }
 }
