@@ -43,6 +43,9 @@ pub enum AgentThreadRequest {
 pub struct CreateAgentThread {
     /// Root folder of the project the thread runs in.
     pub project: PathBuf,
+    /// The ssh host the project is on. The project is local when absent.
+    #[serde(default)]
+    pub host: Option<String>,
     /// Id of the agent (`claude-acp`). The project's selected agent when absent.
     #[serde(default)]
     pub agent: Option<String>,
@@ -696,5 +699,15 @@ mod tests {
             panic!("a valid request should parse");
         };
         assert_eq!(request.config_options.len(), 1);
+        assert_eq!(request.host, None);
+
+        let request = r#"{"action": "create", "host": "agent-vm", "project": "/project",
+            "prompt": "Hi"}"#;
+        let Ok(AgentThreadRequest::Create(request)) =
+            serde_json::from_str::<AgentThreadRequest>(request)
+        else {
+            panic!("a request for a project on a host should parse");
+        };
+        assert_eq!(request.host.as_deref(), Some("agent-vm"));
     }
 }

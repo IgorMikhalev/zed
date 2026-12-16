@@ -22859,6 +22859,7 @@ dependencies = [
  "recent_projects",
  "release_channel",
  "remote",
+ "remote_connection",
  "remote_server",
  "repl",
  "reqwest_client",

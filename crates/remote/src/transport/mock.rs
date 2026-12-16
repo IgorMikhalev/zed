@@ -58,6 +58,12 @@ use std::{
 };
 use util::paths::{PathStyle, RemotePathBuf};
 
+/// The channels to send to a client and to receive from it.
+pub type ProxyChannels = (
+    mpsc::UnboundedSender<Envelope>,
+    mpsc::UnboundedReceiver<Envelope>,
+);
+
 /// Unique identifier for a mock connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct MockConnectionOptions {
@@ -72,14 +78,7 @@ pub struct MockRemoteConnection {
     message_interceptors: parking_lot::Mutex<Option<MessageInterceptors>>,
     path_style: parking_lot::Mutex<PathStyle>,
     reported_options: parking_lot::Mutex<Option<RemoteConnectionOptions>>,
-    pub(crate) proxy_tx: parking_lot::Mutex<
-        Option<
-            mpsc::UnboundedSender<(
-                mpsc::UnboundedSender<Envelope>,
-                mpsc::UnboundedReceiver<Envelope>,
-            )>,
-        >,
-    >,
+    pub(crate) proxy_tx: parking_lot::Mutex<Option<mpsc::UnboundedSender<ProxyChannels>>>,
     pub(crate) proxy_exit_code: parking_lot::Mutex<Option<i32>>,
 }
 
@@ -148,6 +147,17 @@ impl MockConnection {
             client_to_server: Arc::new(client_to_server),
             server_to_client: Arc::new(server_to_client),
         });
+    }
+
+    /// Hands out the channels of each client instead of sharing one server between them, as a
+    /// real host starts a server per client.
+    pub fn take_proxies(
+        options: &RemoteConnectionOptions,
+        cx: &mut App,
+    ) -> mpsc::UnboundedReceiver<ProxyChannels> {
+        let (proxy_tx, proxy_rx) = mpsc::unbounded();
+        *Self::pending(options, cx).proxy_tx.lock() = Some(proxy_tx);
+        proxy_rx
     }
 
     /// Makes the connection report `path_style`, as a connection to a host of another OS would.

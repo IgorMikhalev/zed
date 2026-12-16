@@ -455,8 +455,10 @@ impl SerializedPane {
         })?;
 
         for item_handle in items.iter().flatten() {
+            let in_background =
+                workspace.read_with(cx, |workspace, _| workspace.is_in_background())?;
             pane.update_in(cx, |pane, window, cx| {
-                pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                pane.add_item(item_handle.clone(), true, !in_background, None, window, cx);
             })?;
         }
 
