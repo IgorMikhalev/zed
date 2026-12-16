@@ -3649,29 +3649,34 @@ impl ThreadView {
     }
 
     pub fn sync_renamed_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {
+        self.renamed_title_sync(title, cx).detach_and_notify_err(
+            self.workspace.clone(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn renamed_title_sync(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
         if self.is_subagent() {
-            return;
+            return Task::ready(Ok(()));
         }
         let connection = self.thread.read(cx).connection().clone();
         if self.as_native_thread(cx).is_none()
             && let Some(store) = ThreadMetadataStore::try_global(cx)
             && store.read(cx).entry(self.root_thread_id).is_some()
         {
-            store
-                .update(cx, |store, cx| {
-                    store.sync_session_title(
-                        self.root_thread_id,
-                        self.session_id.clone(),
-                        title,
-                        std::future::ready(Ok(AgentConnectedState { connection })),
-                        cx,
-                    )
-                })
-                .detach_and_notify_err(self.workspace.clone(), window, cx);
+            store.update(cx, |store, cx| {
+                store.sync_session_title(
+                    self.root_thread_id,
+                    self.session_id.clone(),
+                    title,
+                    std::future::ready(Ok(AgentConnectedState { connection })),
+                    cx,
+                )
+            })
         } else {
             self.thread
                 .update(cx, |thread, cx| thread.set_title(title, cx))
-                .detach_and_notify_err(self.workspace.clone(), window, cx);
         }
     }
 

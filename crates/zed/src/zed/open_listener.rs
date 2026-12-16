@@ -1,6 +1,7 @@
 use crate::handle_open_request;
 use crate::restore_or_create_workspace;
 use agent_ui::ExternalSourcePrompt;
+use agent_ui::thread_dispatch::{self, AgentThreadRequest};
 use anyhow::{Context as _, Result, anyhow};
 use cli::{CliRequest, CliResponse, CliResponseSink};
 use cli::{IpcHandshake, ipc};
@@ -12,10 +13,11 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::channel::{mpsc, oneshot};
 use futures::future;
 
+use collections::HashMap;
 use futures::{FutureExt, StreamExt};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
+use gpui::{App, AsyncApp, Context, Entity, Focusable as _, Global, TaskExt, Window, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
@@ -31,7 +33,10 @@ use util::debug_panic;
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::PathList;
 use workspace::item::ItemHandle;
-use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
+use workspace::{
+    AppState, MultiWorkspace, OpenMode, OpenOptions, OpenResult, SerializedWorkspaceLocation,
+    Workspace,
+};
 
 #[derive(Default, Debug)]
 pub struct OpenRequest {
@@ -711,7 +716,170 @@ pub async fn handle_cli_request(
             responses.send(response).log_err();
             responses.send(CliResponse::Exit { status }).log_err();
         }
+        CliRequest::AgentThread { request } => {
+            // Deliberately does not activate the app: the thread starts in
+            // the background, beside whatever the user is working on.
+            let (response, status) =
+                match handle_agent_thread_request(&request, app_state, cx).await {
+                    Ok(message) => (CliResponse::Stdout { message }, 0),
+                    Err(error) => (
+                        CliResponse::Stderr {
+                            message: format!("{error:#}"),
+                        },
+                        1,
+                    ),
+                };
+            responses.send(response).log_err();
+            responses.send(CliResponse::Exit { status }).log_err();
+        }
     }
+}
+
+async fn handle_agent_thread_request(
+    request: &str,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<String> {
+    let request = serde_json::from_str(request).context("invalid agent thread request")?;
+    match request {
+        AgentThreadRequest::Create(request) => {
+            let (window, workspace) =
+                workspace_for_background_thread(&request.project, app_state, cx).await?;
+            let thread =
+                thread_dispatch::create_thread_in_background(workspace, window, request, cx)
+                    .await?;
+            Ok(serde_json::to_string(&thread)?)
+        }
+    }
+}
+
+/// Opening a project takes a while; a second request for the same project
+/// meanwhile would open it a second time. Requests for other projects do not
+/// wait for it.
+#[derive(Default)]
+struct BackgroundWorkspaceLocks(HashMap<PathBuf, Arc<futures::lock::Mutex<()>>>);
+
+impl Global for BackgroundWorkspaceLocks {}
+
+/// The workspace of the local project rooted at `project`. One that is not
+/// open is added to a window without becoming its active workspace; only
+/// when there is no window does it open one.
+async fn workspace_for_background_thread(
+    project: &Path,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let lock = cx.update(|cx| {
+        cx.default_global::<BackgroundWorkspaceLocks>()
+            .0
+            .entry(project.to_path_buf())
+            .or_default()
+            .clone()
+    });
+    let _opening = lock.lock().await;
+    anyhow::ensure!(
+        project.is_absolute(),
+        "the project path {project:?} is not absolute"
+    );
+    anyhow::ensure!(
+        app_state.fs.is_dir(project).await,
+        "the project path {project:?} is not a folder"
+    );
+    let path_list = PathList::new(&[project]);
+    // Zed may have opened the project under its resolved path.
+    let resolved_path_list = app_state
+        .fs
+        .canonicalize(project)
+        .await
+        .map(|resolved| PathList::new(&[resolved]))
+        .unwrap_or_else(|_| path_list.clone());
+
+    let (open, window) = cx.update(|cx| {
+        let windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .collect::<Vec<_>>();
+        let open = windows.iter().find_map(|window| {
+            let multi_workspace = window.read(cx).ok()?;
+            let workspace = multi_workspace
+                .workspace_for_paths(&path_list, None, cx)
+                .or_else(|| multi_workspace.workspace_for_paths(&resolved_path_list, None, cx))?;
+            Some((*window, workspace))
+        });
+        // A project the sidebar of a window lists gets its workspace there.
+        let window = windows
+            .iter()
+            .find(|window| {
+                window.read(cx).is_ok_and(|multi_workspace| {
+                    multi_workspace.project_group_keys().iter().any(|key| {
+                        key.host().is_none()
+                            && (*key.path_list() == path_list
+                                || *key.path_list() == resolved_path_list)
+                    })
+                })
+            })
+            .copied()
+            .or_else(|| {
+                cx.active_window()
+                    .and_then(|window| window.downcast::<MultiWorkspace>())
+            })
+            .or_else(|| windows.first().copied());
+        (open, window)
+    });
+    if let Some(open) = open {
+        return Ok(open);
+    }
+
+    // `OpenMode::Add` opens no window of its own; without one, there is
+    // nothing to add the project to.
+    let open_mode = if window.is_some() {
+        OpenMode::Add
+    } else {
+        OpenMode::NewWindow
+    };
+    // A new workspace takes the keyboard focus, even one that is not shown.
+    let focused = window.and_then(|window| {
+        window
+            .update(cx, |_, window, cx| window.focused(cx))
+            .ok()
+            .flatten()
+    });
+    // Given back as soon as the workspace exists, before the user can type.
+    let init = focused.clone().map(|focused| {
+        Box::new(
+            move |_: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+                focused.focus(window, cx);
+            },
+        ) as Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>
+    });
+    let OpenResult {
+        window, workspace, ..
+    } = cx
+        .update(|cx| {
+            Workspace::new_local(
+                vec![project.to_path_buf()],
+                app_state,
+                window,
+                None,
+                init,
+                open_mode,
+                cx,
+            )
+        })
+        .await?;
+    // Restoring its items, the workspace can take the focus once more; a
+    // focus the user moved meanwhile stays where they put it.
+    if let Some(focused) = focused {
+        window
+            .update(cx, |_, window, cx| {
+                if workspace.focus_handle(cx).is_focused(window) {
+                    focused.focus(window, cx);
+                }
+            })
+            .log_err();
+    }
+    Ok((window, workspace))
 }
 
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
@@ -3315,5 +3483,166 @@ mod tests {
         );
         // File opened in existing window
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// What the CLI prints and its exit status for an `--agent-thread` request.
+    fn agent_thread_answer_on_the_cli(
+        cx: &mut TestAppContext,
+        app_state: Arc<AppState>,
+        request: &str,
+    ) -> (String, i32) {
+        let (request_tx, request_rx) = mpsc::unbounded::<CliRequest>();
+        let (response_tx, response_rx) = std::sync::mpsc::channel::<CliResponse>();
+        let response_sink: Box<dyn CliResponseSink> = Box::new(SyncResponseSender(response_tx));
+        request_tx
+            .unbounded_send(CliRequest::AgentThread {
+                request: request.to_string(),
+            })
+            .expect("the handler should take the request");
+        cx.spawn(|mut cx| async move {
+            handle_cli_connection((request_rx, response_sink), app_state, &mut cx).await;
+        })
+        .detach();
+        cx.run_until_parked();
+
+        let mut printed = String::new();
+        let mut status = None;
+        for response in response_rx.try_iter() {
+            match response {
+                CliResponse::Stdout { message } | CliResponse::Stderr { message } => {
+                    printed.push_str(&message)
+                }
+                CliResponse::Exit { status: exit } => status = Some(exit),
+                _ => {}
+            }
+        }
+        (printed, status.expect("the CLI should be told to exit"))
+    }
+
+    #[gpui::test]
+    async fn test_agent_thread_request_is_answered_on_the_cli(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+
+        let (printed, status) = agent_thread_answer_on_the_cli(
+            cx,
+            app_state,
+            &json!({
+                "action": "create",
+                "project": path!("/no-such-project"),
+                "prompt": "Hi",
+            })
+            .to_string(),
+        );
+
+        assert_eq!(status, 1);
+        assert!(
+            printed.contains("is not a folder"),
+            "the CLI should print why the thread was not created: {printed}"
+        );
+        assert_eq!(cx.windows().len(), 0, "a refused request opens no window");
+    }
+
+    #[gpui::test]
+    async fn test_invalid_agent_thread_request_is_refused_on_the_cli(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+
+        let (printed, status) =
+            agent_thread_answer_on_the_cli(cx, app_state, r#"{"action":"create","prompt":"Hi"#);
+
+        assert_eq!(status, 1);
+        assert!(
+            printed.contains("invalid agent thread request"),
+            "the CLI should print why the request was refused: {printed}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_workspace_for_background_thread_keeps_active_workspace(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project_a"), json!({ "file.txt": "content" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project_b"), json!({ "file.txt": "content" }))
+            .await;
+
+        open_workspace_file(
+            path!("/project_a"),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        assert_eq!(cx.windows().len(), 1);
+        let multi_workspace = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let active_workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        let focused = |cx: &mut TestAppContext| {
+            multi_workspace
+                .update(cx, |_, window, cx| window.focused(cx))
+                .unwrap()
+        };
+        let focused_before = focused(cx);
+        assert!(focused_before.is_some());
+
+        let background_workspace = |cx: &TestAppContext| {
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                workspace_for_background_thread(Path::new(path!("/project_b")), app_state, &mut cx)
+                    .await
+            })
+        };
+        // Requests that come at once share the workspace the first one opens.
+        let first = background_workspace(cx);
+        let second = background_workspace(cx);
+        let (window, workspace) = first.await.unwrap();
+        let (_, second_workspace) = second.await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(second_workspace, workspace);
+        assert_eq!(
+            focused(cx),
+            focused_before,
+            "the focus should stay where it was"
+        );
+
+        assert_eq!(cx.windows().len(), 1, "no window should be opened");
+        assert_eq!(window.window_id(), multi_workspace.window_id());
+        assert_ne!(workspace, active_workspace);
+        multi_workspace
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace.workspace(),
+                    &active_workspace,
+                    "the active workspace should stay the same"
+                );
+                assert_eq!(
+                    multi_workspace
+                        .workspaces()
+                        .filter(|held| *held == &workspace)
+                        .count(),
+                    1,
+                    "the window should hold the new workspace once"
+                );
+                assert_eq!(multi_workspace.workspaces().count(), 2);
+                assert_eq!(
+                    PathList::new(&workspace.read(cx).root_paths(cx)),
+                    PathList::new(&[Path::new(path!("/project_b"))])
+                );
+            })
+            .unwrap();
+
+        let (_, workspace_again) = background_workspace(cx).await.unwrap();
+        assert_eq!(
+            workspace_again, workspace,
+            "an open project should not get a second workspace"
+        );
     }
 }

@@ -27,7 +27,7 @@ use agent_client_protocol::{
 use anyhow::anyhow;
 use collections::HashMap;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::future::Shared;
 use futures::{Future, FutureExt as _};
 use project::agent_server_store::{
@@ -865,6 +865,19 @@ impl AcpConnection {
         default_config_task: Option<Task<()>>,
         cx: &mut App,
     ) {
+        // The signal is apart from the task so that releasing the session
+        // still cancels the task while someone waits for it.
+        let (default_config_task, default_config_applied) = match default_config_task {
+            Some(task) => {
+                let (applied_tx, applied_rx) = oneshot::channel();
+                let task = cx.spawn(async move |_| {
+                    task.await;
+                    applied_tx.send(()).ok();
+                });
+                (Some(task), Some(applied_rx.shared()))
+            }
+            None => (None, None),
+        };
         let release_subscription = cx.observe_release(thread, {
             let session_id = session_id.clone();
             let thread = thread.downgrade();
@@ -885,9 +898,30 @@ impl AcpConnection {
                 session_modes,
                 config_options,
                 default_config_task,
+                default_config_applied,
                 _release_subscription: release_subscription,
             },
         );
+    }
+
+    /// The value the settings give the session option `config_id` of this agent.
+    pub fn default_config_option(&self, config_id: &str) -> Option<AgentConfigOptionValue> {
+        self.defaults.config_option(config_id)
+    }
+
+    /// Resolves once the settings' default config options are applied to a
+    /// new session, with an error when the session was released first. A
+    /// caller that sets options of its own waits for it, so that the defaults
+    /// do not overwrite them.
+    pub fn default_config_applied(
+        &self,
+        session_id: &acp_v2::SessionId,
+    ) -> Option<Shared<oneshot::Receiver<()>>> {
+        self.sessions
+            .borrow()
+            .get(session_id)?
+            .default_config_applied
+            .clone()
     }
 
     fn remove_session(
@@ -8702,6 +8736,7 @@ exit 7
                 session_modes: None,
                 config_options: None,
                 default_config_task: None,
+                default_config_applied: None,
                 _release_subscription: Subscription::new(|| {}),
             },
         );

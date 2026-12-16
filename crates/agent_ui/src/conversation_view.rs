@@ -946,6 +946,13 @@ impl ConversationView {
         }
     }
 
+    pub(crate) fn load_error(&self) -> Option<&LoadError> {
+        match &self.server_state {
+            ServerState::LoadError { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
     pub fn as_connected_mut(&mut self) -> Option<&mut ConnectedServerState> {
         match &mut self.server_state {
             ServerState::Connected(connected) => Some(connected),
