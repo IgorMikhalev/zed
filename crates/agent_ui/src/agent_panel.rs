@@ -1246,6 +1246,10 @@ pub struct AgentPanel {
     last_created_entry_kind: AgentPanelEntryKind,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
+    /// Threads started from outside the app that are not sent yet: idle
+    /// until then, they would be the first ones dropped from the panel. One
+    /// whose prompt could not be sent stays here until it is removed.
+    starting_dispatched_threads: HashSet<ThreadId>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -1694,6 +1698,7 @@ impl AgentPanel {
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
+            starting_dispatched_threads: HashSet::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
@@ -4503,15 +4508,29 @@ impl AgentPanel {
     }
 
     fn remove_retained_thread(&mut self, thread_id: &ThreadId) -> Option<Entity<ConversationView>> {
+        self.starting_dispatched_threads.remove(thread_id);
         self.retained_thread_subscriptions.remove(thread_id);
         self.retained_threads.remove(thread_id)
+    }
+
+    pub(crate) fn keep_dispatched_thread(&mut self, thread_id: ThreadId) {
+        self.starting_dispatched_threads.insert(thread_id);
+    }
+
+    pub(crate) fn release_dispatched_thread(&mut self, thread_id: ThreadId, cx: &App) {
+        if self.starting_dispatched_threads.remove(&thread_id) {
+            self.cleanup_retained_threads(cx);
+        }
     }
 
     fn cleanup_retained_threads(&mut self, cx: &App) {
         let mut potential_removals = self
             .retained_threads
             .iter()
-            .filter(|(_id, view)| {
+            .filter(|(id, view)| {
+                if self.starting_dispatched_threads.contains(id) {
+                    return false;
+                }
                 let view = view.read(cx);
                 if view.has_pending_selections() || view.has_saved_input() {
                     return false;

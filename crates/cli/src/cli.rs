@@ -74,6 +74,11 @@ pub enum CliRequest {
     },
     /// Print a diagnostic snapshot of the app's GPUI and platform state.
     DebugState,
+    /// Create an agent thread without bringing the app forward.
+    /// `request` is JSON, so that it can grow without changing this protocol.
+    AgentThread {
+        request: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
