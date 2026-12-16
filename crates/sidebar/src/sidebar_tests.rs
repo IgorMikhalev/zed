@@ -17732,6 +17732,83 @@ async fn test_remote_archive_thread_with_active_connection(
 }
 
 #[gpui::test]
+async fn test_archive_remote_thread_activates_next_thread(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (project, _headless, _opts) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    let archived_session_id = acp::SessionId::new(Arc::from("archived"));
+    let next_session_id = acp::SessionId::new(Arc::from("next"));
+    for (session_id, day) in [(&archived_session_id, 2), (&next_session_id, 1)] {
+        save_thread_metadata(
+            session_id.clone(),
+            Some(session_id.0.to_string().into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day, 0, 0, 0).unwrap(),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    cx.run_until_parked();
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let thread_id = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&archived_session_id)
+            .unwrap()
+            .thread_id;
+        sidebar.active_entry = Some(ActiveEntry::Thread {
+            thread_id,
+            session_id: Some(archived_session_id.clone()),
+            workspace: workspace.clone(),
+        });
+        sidebar.archive_thread(&archived_session_id, window, cx);
+
+        assert_active_thread(
+            sidebar,
+            &next_session_id,
+            "archiving should open the next thread of the remote project, not a new one",
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_remote_linked_worktree_workspace_to_remove_uses_remote_connection(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
