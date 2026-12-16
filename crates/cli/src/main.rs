@@ -132,6 +132,11 @@ struct Args {
     /// (windows, displays, frame scheduling, cursor), for debugging.
     #[arg(long)]
     debug_state: bool,
+    /// Create an agent thread in the running Zed without bringing it
+    /// to the front. Takes the path of a JSON request, or `-` to read it from
+    /// stdin, and prints the thread as JSON.
+    #[arg(long, value_name = "REQUEST")]
+    agent_thread: Option<String>,
     /// Open the project in a dev container.
     ///
     /// Automatically triggers "Reopen in Dev Container" if a `.devcontainer/`
@@ -651,6 +656,14 @@ fn run() -> Result<()> {
         }
     }
 
+    let agent_thread_request = match args.agent_thread.as_deref() {
+        Some("-") => Some(io::read_to_string(io::stdin()).context("reading the request")?),
+        Some(path) => {
+            Some(fs::read_to_string(path).with_context(|| format!("reading the request {path}"))?)
+        }
+        None => None,
+    };
+
     anyhow::ensure!(
         args.dev_server_token.is_none(),
         "Dev servers were removed in v0.157.x please upgrade to SSH remoting: https://zed.dev/docs/remote-development"
@@ -691,7 +704,9 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
-                tx.send(if args.debug_state {
+                tx.send(if let Some(request) = agent_thread_request {
+                    CliRequest::AgentThread { request }
+                } else if args.debug_state {
                     CliRequest::DebugState
                 } else {
                     open_request

@@ -36,7 +36,11 @@ use agent_client_protocol::{
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
-use futures::{Future, channel::mpsc};
+use futures::{
+    Future,
+    channel::{mpsc, oneshot},
+    future::Shared,
+};
 use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, Task, WeakEntity};
 use project::agent_server_store::{
     AgentServerCommand, AgentServerStore, ResolvedAgentServerCommand,
@@ -525,6 +529,8 @@ pub struct AcpSession {
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
     config_options: Option<ConfigOptions>,
     default_config_task: Option<Task<()>>,
+    /// Resolves once `default_config_task` is through, or dropped.
+    default_config_applied: Option<Shared<oneshot::Receiver<()>>>,
     _release_subscription: Subscription,
 }
 
@@ -960,6 +966,7 @@ fn apply_subagent_update(
             session_modes: None,
             config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
             default_config_task: None,
+            default_config_applied: None,
             _release_subscription: release_subscription,
         },
     );
