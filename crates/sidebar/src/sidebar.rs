@@ -4749,9 +4749,7 @@ impl Sidebar {
         match entry {
             ActivatableEntry::Thread { metadata, .. } => {
                 let Some(workspace) = self.multi_workspace.upgrade().and_then(|multi_workspace| {
-                    multi_workspace
-                        .read(cx)
-                        .workspace_for_paths(metadata.folder_paths(), None, cx)
+                    find_workspace_for_thread(multi_workspace.read(cx), metadata, cx)
                 }) else {
                     return false;
                 };
