@@ -154,6 +154,12 @@ pub trait AgentConnection {
         Task::ready(Err(anyhow::Error::msg("Loading sessions is not supported")))
     }
 
+    /// Whether the agent's process has exited, as when the connection to the host it ran on
+    /// broke. Such a connection can start no session; a new one has to be made.
+    fn has_exited(&self) -> bool {
+        false
+    }
+
     /// Whether this agent supports explicitly closing existing sessions.
     fn supports_close_session(&self) -> bool {
         false
@@ -979,7 +985,7 @@ mod test_support {
     //! - `create_test_png_base64` for generating test images
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use action_log::ActionLog;
     use collections::{HashMap, VecDeque};
@@ -1054,6 +1060,7 @@ mod test_support {
         next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
+        exited: Arc<AtomicBool>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
         supports_receipt_submissions: bool,
         supports_retry: bool,
@@ -1129,6 +1136,7 @@ mod test_support {
                 next_title_response: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
+                exited: Default::default(),
                 next_cancel_error: Default::default(),
                 permission_requests: HashMap::default(),
                 sessions: Arc::default(),
@@ -1159,6 +1167,11 @@ mod test_support {
 
         pub fn shutdown_calls(&self) -> usize {
             self.shutdown_calls.load(Ordering::SeqCst)
+        }
+
+        /// Makes the connection report that its agent's process has exited.
+        pub fn exit(&self) {
+            self.exited.store(true, Ordering::SeqCst);
         }
 
         pub fn set_next_prompt_updates(&self, updates: Vec<acp_v1::SessionUpdate>) {
@@ -1429,6 +1442,10 @@ mod test_support {
     impl AgentConnection for StubAgentConnection {
         fn description_format(&self) -> AgentDescriptionFormat {
             self.description_format
+        }
+
+        fn has_exited(&self) -> bool {
+            self.exited.load(Ordering::SeqCst)
         }
 
         fn shutdown(&self) {

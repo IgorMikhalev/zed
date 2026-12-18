@@ -190,7 +190,16 @@ impl AgentConnectionStore {
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
         if let Some(entry) = self.entries.get(&key) {
-            return entry.clone();
+            // An agent on a host dies with the connection to it; after a reconnect, a new
+            // connection is made on first use rather than handing out the dead one.
+            let exited = matches!(
+                entry.read(cx),
+                AgentConnectionEntry::Connected(state) if state.connection.has_exited()
+            );
+            if !exited {
+                return entry.clone();
+            }
+            self.entries.remove(&key);
         }
 
         let (mut new_version_rx, mut loading_status_rx, connect_task) =
@@ -470,6 +479,43 @@ mod tests {
             drop(other_view);
             drop(connected);
         }
+    }
+
+    #[gpui::test]
+    async fn test_connection_whose_agent_exited_is_made_again(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let first = StubAgentConnection::new();
+        let second = StubAgentConnection::new();
+        let connect = |connection: &StubAgentConnection, cx: &mut TestAppContext| {
+            let entry = store.update(cx, |store, cx| {
+                store.request_connection(
+                    Agent::Stub,
+                    Rc::new(StubAgentServer::new(connection.clone())),
+                    cx,
+                )
+            });
+            entry.read_with(cx, |entry, _| entry.wait_for_connection())
+        };
+
+        let connected = connect(&first, cx).await.expect("connected");
+        cx.run_until_parked();
+        let again = connect(&second, cx).await.expect("connected");
+        assert!(
+            Rc::ptr_eq(&connected.connection, &again.connection),
+            "a live connection is shared"
+        );
+
+        first.exit();
+        let replaced = connect(&second, cx).await.expect("connected again");
+        assert!(
+            !Rc::ptr_eq(&connected.connection, &replaced.connection),
+            "a connection whose agent exited is not handed out again"
+        );
+        assert!(!replaced.connection.has_exited());
     }
 
     struct PendingAgentServer {

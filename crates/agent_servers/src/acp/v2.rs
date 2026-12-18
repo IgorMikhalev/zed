@@ -33,7 +33,12 @@ use project::{
     agent_server_store::{AllAgentServersSettings, ResolvedAgentServerCommand},
 };
 use settings::{AgentConfigOptionValue, SettingsStore};
-use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 use task::SpawnInTerminal;
 use util::ResultExt as _;
 use util::path_list::PathList;
@@ -208,6 +213,7 @@ pub struct AcpV2Connection {
     pending_session_updates: Rc<RefCell<PendingSessionUpdates>>,
     session_owners: Rc<RefCell<HashMap<acp::SessionId, SessionOwner>>>,
     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
+    exited: Rc<Cell<bool>>,
 }
 
 struct ConnectionRuntime {
@@ -301,11 +307,13 @@ impl AcpV2Connection {
         let owned = runtime
             .as_mut()
             .context("Agent connection shut down during startup")?;
+        let exited = connection.exited.clone();
         owned._wait_task = Some(runtime::watch_process(
             status,
             drained,
             debug_log,
-            |error, _cx| {
+            move |error, _cx| {
+                exited.set(true);
                 log::warn!("ACP v2 agent exited: {error}");
             },
             cx,
@@ -465,6 +473,7 @@ impl AcpV2Connection {
             pending_session_updates,
             session_owners: Rc::new(RefCell::new(HashMap::default())),
             runtime,
+            exited: Rc::default(),
         };
         cx.update(|cx| result.refresh_auth_status(cx));
         Ok(result)
@@ -1349,6 +1358,10 @@ impl AcpV2Connection {
 }
 
 impl AgentConnection for AcpV2Connection {
+    fn has_exited(&self) -> bool {
+        self.exited.get()
+    }
+
     fn shutdown(&self) {
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);

@@ -40,7 +40,10 @@ use settings::{AgentConfigOptionValue, SettingsStore};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::{any::Any, cell::RefCell};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+};
 use task::SpawnInTerminal;
 use util::ResultExt as _;
 use util::path_list::PathList;
@@ -96,6 +99,7 @@ pub struct AcpConnection {
     _runtime: runtime::ClientRuntime,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     _wait_task: Task<()>,
+    exited: Rc<Cell<bool>>,
     _stderr_task: Shared<Task<()>>,
 }
 
@@ -683,13 +687,16 @@ impl AcpConnection {
             return Err(UnsupportedVersion.into());
         }
 
+        let exited = Rc::new(Cell::new(false));
         let wait_task = runtime::watch_process(
             status_fut,
             drained,
             debug_log.clone(),
             {
                 let sessions = sessions.clone();
+                let exited = exited.clone();
                 move |load_error, cx| {
+                    exited.set(true);
                     emit_load_error_to_all_sessions(&sessions, load_error, cx);
                 }
             },
@@ -780,6 +787,7 @@ impl AcpConnection {
             _runtime: runtime,
             dispatch_tx,
             _wait_task: wait_task,
+            exited,
             _stderr_task: stderr_task,
             _child: Some(child),
         };
@@ -835,6 +843,7 @@ impl AcpConnection {
             ),
             dispatch_tx,
             _wait_task: Task::ready(()),
+            exited: Rc::default(),
             _stderr_task: Task::ready(()).shared(),
         }
     }
@@ -1431,6 +1440,10 @@ fn meta_terminal_auth_task(
 impl AgentConnection for AcpConnection {
     fn agent_id(&self) -> AgentId {
         self.id.clone()
+    }
+
+    fn has_exited(&self) -> bool {
+        self.exited.get()
     }
 
     fn protocol_version(&self) -> Option<ProtocolVersion> {
