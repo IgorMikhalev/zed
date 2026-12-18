@@ -4650,6 +4650,11 @@ impl AcpThread {
             .map(|(_, state)| state)
     }
 
+    /// Whether a turn this thread prompted is still running.
+    pub fn has_running_turn(&self) -> bool {
+        self.running_turn.is_some()
+    }
+
     pub fn foreground_activity(&self) -> ForegroundActivity {
         self.activity.phase()
     }

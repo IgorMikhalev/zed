@@ -861,6 +861,156 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_send_is_allowed_after_a_turn_this_machine_did_not_prompt(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        init_panel_test(cx).await;
+        let (project, _remote_client, _headless) = open_mock_remote_project(cx, server_cx).await;
+        let mut panel_cx = open_panel_with_lister(project, StubAgentConnection::new(), cx);
+        let panel = panel_cx.update(|window, cx| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .expect("window should hold a multi-workspace")
+                .read(cx)
+                .workspace()
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .expect("the agent panel should be added")
+        });
+        let connection = StubAgentConnection::new().with_listed_sessions(Vec::new());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut panel_cx);
+        let session_id = crate::test_support::active_session_id(&panel, &panel_cx);
+        let session_at = {
+            let session_id = session_id.clone();
+            move |updated_at: &str| AgentSessionInfo {
+                updated_at: Some(
+                    chrono::DateTime::parse_from_rfc3339(updated_at)
+                        .expect("valid time")
+                        .into(),
+                ),
+                ..session(&session_id.0, "/project")
+            }
+        };
+        connection.set_listed_sessions(vec![session_at("2026-01-01T10:00:00Z")]);
+        let connection_in_turn = connection.clone();
+        let session_in_turn = session_at.clone();
+        connection.set_next_prompt_action(move |_, _| {
+            connection_in_turn.set_listed_sessions(vec![session_in_turn("2026-01-01T10:01:00Z")]);
+            Ok(())
+        });
+        crate::test_support::send_message(&panel, &mut panel_cx);
+        panel_cx.run_until_parked();
+
+        // A message from another session on the host starts a turn in this one.
+        connection.set_listed_sessions(vec![session_at("2026-01-01T10:05:00Z")]);
+        panel_cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk::new(
+                        "Result of the other thread".into(),
+                    ),
+                ),
+                cx,
+            )
+        });
+        panel_cx.run_until_parked();
+
+        let connection_in_turn = connection.clone();
+        connection.set_next_prompt_action(move |_, _| {
+            connection_in_turn.set_listed_sessions(vec![session_at("2026-01-01T10:06:00Z")]);
+            Ok(())
+        });
+        crate::test_support::send_message(&panel, &mut panel_cx);
+
+        assert_eq!(user_message_count(&panel, &panel_cx), 2);
+        assert!(
+            !panel.read_with(&panel_cx, |panel, cx| {
+                panel
+                    .active_thread_view(cx)
+                    .expect("a thread should be open")
+                    .read(cx)
+                    .has_thread_error()
+            }),
+            "the turn was shown here, so it was not continued elsewhere"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_send_is_blocked_when_another_machine_continued_after_a_turn_this_machine_did_not_prompt(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        init_panel_test(cx).await;
+        let (project, _remote_client, _headless) = open_mock_remote_project(cx, server_cx).await;
+        let mut panel_cx = open_panel_with_lister(project, StubAgentConnection::new(), cx);
+        let panel = panel_cx.update(|window, cx| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .expect("window should hold a multi-workspace")
+                .read(cx)
+                .workspace()
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .expect("the agent panel should be added")
+        });
+        let connection = StubAgentConnection::new().with_listed_sessions(Vec::new());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut panel_cx);
+        let session_id = crate::test_support::active_session_id(&panel, &panel_cx);
+        let session_at = {
+            let session_id = session_id.clone();
+            move |updated_at: &str| AgentSessionInfo {
+                updated_at: Some(
+                    chrono::DateTime::parse_from_rfc3339(updated_at)
+                        .expect("valid time")
+                        .into(),
+                ),
+                ..session(&session_id.0, "/project")
+            }
+        };
+        connection.set_listed_sessions(vec![session_at("2026-01-01T10:00:00Z")]);
+        let connection_in_turn = connection.clone();
+        let session_in_turn = session_at.clone();
+        connection.set_next_prompt_action(move |_, _| {
+            connection_in_turn.set_listed_sessions(vec![session_in_turn("2026-01-01T10:01:00Z")]);
+            Ok(())
+        });
+        crate::test_support::send_message(&panel, &mut panel_cx);
+        panel_cx.run_until_parked();
+
+        connection.set_listed_sessions(vec![session_at("2026-01-01T10:05:00Z")]);
+        panel_cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk::new(
+                        "Result of the other thread".into(),
+                    ),
+                ),
+                cx,
+            )
+        });
+        panel_cx.run_until_parked();
+
+        // Later, the session goes on on another machine.
+        connection.set_listed_sessions(vec![session_at("2026-01-01T11:00:00Z")]);
+        connection.set_next_prompt_action(|_, _| Ok(()));
+        crate::test_support::send_message(&panel, &mut panel_cx);
+
+        assert_eq!(user_message_count(&panel, &panel_cx), 1);
+        assert!(panel.read_with(&panel_cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .expect("a thread should be open")
+                .read(cx)
+                .has_thread_error()
+        }));
+    }
+
+    #[gpui::test]
     async fn test_panel_does_not_discover_for_local_project(cx: &mut TestAppContext) {
         let fs = init_panel_test(cx).await;
         fs.insert_tree("/project", json!({ "file.txt": "" })).await;
