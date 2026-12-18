@@ -83,7 +83,7 @@ use zed::{
     OpenListener, OpenRequest, RawOpenRequest, app_menus, build_window_options,
     derive_paths_with_position, edit_prediction_registry, handle_cli_connection,
     handle_cli_request, handle_keymap_file_changes, initialize_workspace,
-    open_paths_with_positions,
+    open_paths_with_positions, watch_hosts_for_thread_requests,
 };
 
 use crate::zed::{CrashHandler, OpenRequestKind, eager_load_active_theme_and_icon_theme};
@@ -887,6 +887,7 @@ fn main() {
         }
 
         initialize_workspace(app_state.clone(), cx);
+        watch_hosts_for_thread_requests(app_state.clone(), cx);
 
         cx.activate(true);
 

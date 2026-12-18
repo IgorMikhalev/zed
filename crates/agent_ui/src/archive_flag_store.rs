@@ -3,8 +3,10 @@ use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
 use db::kvp::KeyValueStore;
 use futures::{
-    AsyncWriteExt as _, FutureExt as _,
+    AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, StreamExt as _,
     future::{BoxFuture, Either, Shared},
+    io::BufReader,
+    stream::BoxStream,
 };
 use gpui::{App, AppContext as _, BackgroundExecutor, Context, Entity, Global, Task};
 use project::AgentId;
@@ -84,9 +86,34 @@ pub(crate) trait HostShell: Send + Sync {
         args: Vec<String>,
         input: Option<Vec<u8>>,
     ) -> BoxFuture<'static, Result<std::process::Output>>;
+
+    /// Runs `sh` with the given arguments on a host until it ends or the stream is dropped, and
+    /// gives its output line by line.
+    fn lines(&self, args: Vec<String>) -> Result<BoxStream<'static, std::io::Result<String>>>;
 }
 
-async fn run_with_input(
+pub(crate) fn spawn_lines(
+    mut command: util::command::Command,
+) -> Result<BoxStream<'static, std::io::Result<String>>> {
+    let mut child = command
+        .stdin(util::command::Stdio::null())
+        .stdout(util::command::Stdio::piped())
+        .stderr(util::command::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("the command has no output")?;
+    let lines = BufReader::new(stdout).lines();
+    // The stream owns the process, so dropping the stream ends it.
+    Ok(
+        futures::stream::unfold((child, lines), |(child, mut lines)| async move {
+            let line = lines.next().await?;
+            Some((line, (child, lines)))
+        })
+        .boxed(),
+    )
+}
+
+pub(crate) async fn run_with_input(
     mut command: util::command::Command,
     input: Option<Vec<u8>>,
 ) -> Result<std::process::Output> {
@@ -110,7 +137,20 @@ async fn run_with_input(
     Ok(output)
 }
 
-struct RemoteHostShell(Arc<dyn RemoteConnection>);
+pub(crate) struct RemoteHostShell(pub(crate) Arc<dyn RemoteConnection>);
+
+impl RemoteHostShell {
+    fn command(&self, args: &[String]) -> Result<remote::CommandTemplate> {
+        self.0.build_command(
+            Some("sh".to_string()),
+            args,
+            &Default::default(),
+            None,
+            None,
+            Interactive::No,
+        )
+    }
+}
 
 impl HostShell for RemoteHostShell {
     fn run(
@@ -118,14 +158,7 @@ impl HostShell for RemoteHostShell {
         args: Vec<String>,
         input: Option<Vec<u8>>,
     ) -> BoxFuture<'static, Result<std::process::Output>> {
-        let command = self.0.build_command(
-            Some("sh".to_string()),
-            &args,
-            &Default::default(),
-            None,
-            None,
-            Interactive::No,
-        );
+        let command = self.command(&args);
         async move {
             let command = command?;
             let mut process = util::command::new_command(&command.program);
@@ -136,6 +169,18 @@ impl HostShell for RemoteHostShell {
             run_with_input(process, input).await
         }
         .boxed()
+    }
+
+    fn lines(&self, args: Vec<String>) -> Result<BoxStream<'static, std::io::Result<String>>> {
+        let command = self.command(&args)?;
+        let mut process = util::command::new_command(&command.program);
+        // With all sessions of the shared connection in use, ssh opens one of its own, which
+        // would not notice that the host is gone.
+        process
+            .args(["-o", "ServerAliveInterval=15"])
+            .args(&command.args)
+            .envs(&command.env);
+        spawn_lines(process)
     }
 }
 
@@ -204,7 +249,7 @@ fn compaction(shell: &dyn HostShell, file: &FlagFile) -> Option<BoxFuture<'stati
     )
 }
 
-async fn with_timeout<T>(
+pub(crate) async fn with_timeout<T>(
     command: BoxFuture<'static, Result<T>>,
     executor: &BackgroundExecutor,
 ) -> Result<T> {
@@ -217,7 +262,7 @@ async fn with_timeout<T>(
     }
 }
 
-fn check_status(output: &std::process::Output) -> Result<()> {
+pub(crate) fn check_status(output: &std::process::Output) -> Result<()> {
     if output.status.success() {
         Ok(())
     } else {
@@ -831,6 +876,10 @@ mod tests {
                 .env("XDG_DATA_HOME", &self.data_home)
                 .env("PATH", &self.path);
             run_with_input(command, input).boxed()
+        }
+
+        fn lines(&self, _: Vec<String>) -> Result<BoxStream<'static, std::io::Result<String>>> {
+            Err(anyhow!("the flag file is never followed"))
         }
     }
 

@@ -14,6 +14,7 @@ mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
+pub mod host_thread_requests;
 mod inline_assistant;
 mod inline_prompt_editor;
 mod mention_set;

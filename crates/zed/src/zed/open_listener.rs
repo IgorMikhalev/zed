@@ -1,7 +1,8 @@
 use crate::handle_open_request;
 use crate::restore_or_create_workspace;
 use agent_ui::ExternalSourcePrompt;
-use agent_ui::thread_dispatch::{self, AgentThreadRequest};
+use agent_ui::host_thread_requests;
+use agent_ui::thread_dispatch::{self, AgentThreadRequest, CreateAgentThread};
 use anyhow::{Context as _, Result, anyhow};
 use cli::{CliRequest, CliResponse, CliResponseSink};
 use cli::{IpcHandshake, ipc};
@@ -25,9 +26,10 @@ use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
 use project::Project;
 use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
-use remote::{RemoteConnectionOptions, WslConnectionOptions};
+use remote::{RemoteClientEvent, RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -746,20 +748,53 @@ async fn handle_agent_thread_request(
 ) -> Result<String> {
     let request = serde_json::from_str(request).context("invalid agent thread request")?;
     match request {
-        AgentThreadRequest::Create(request) => {
-            let (window, workspace) = match &request.host {
-                Some(host) => {
-                    remote_workspace_for_background_thread(&request.project, host, app_state, cx)
-                        .await?
-                }
-                None => workspace_for_background_thread(&request.project, app_state, cx).await?,
-            };
-            let thread =
-                thread_dispatch::create_thread_in_background(workspace, window, request, cx)
-                    .await?;
-            Ok(serde_json::to_string(&thread)?)
-        }
+        AgentThreadRequest::Create(request) => create_agent_thread(request, app_state, cx).await,
     }
+}
+
+async fn create_agent_thread(
+    request: CreateAgentThread,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<String> {
+    let (window, workspace) = match &request.host {
+        Some(host) => {
+            remote_workspace_for_background_thread(&request.project, host, app_state, cx).await?
+        }
+        None => workspace_for_background_thread(&request.project, app_state, cx).await?,
+    };
+    let thread =
+        thread_dispatch::create_thread_in_background(workspace, window, request, cx).await?;
+    Ok(serde_json::to_string(&thread)?)
+}
+
+/// Lets programs on the ssh hosts of open projects request threads there.
+pub fn watch_hosts_for_thread_requests(app_state: Arc<AppState>, cx: &mut App) {
+    host_thread_requests::init(
+        Rc::new(move |request, mut cx| {
+            let app_state = app_state.clone();
+            async move { create_agent_thread(request, app_state, &mut cx).await }.boxed_local()
+        }),
+        cx,
+    );
+    cx.observe_new::<Project>(|project, _, cx| {
+        let Some(remote_client) = project.remote_client() else {
+            return;
+        };
+        let connection = remote_client.read(cx).connection_options().clone();
+        let Some(host) = ssh_host(&connection) else {
+            return;
+        };
+        host_thread_requests::watch(&host, connection, cx);
+        cx.subscribe(&remote_client, move |_, remote_client, event, cx| {
+            if let RemoteClientEvent::Reconnected = event {
+                let connection = remote_client.read(cx).connection_options().clone();
+                host_thread_requests::watch(&host, connection, cx);
+            }
+        })
+        .detach();
+    })
+    .detach();
 }
 
 /// Opening a project takes a while; a second request for the same project
@@ -935,13 +970,19 @@ async fn remote_workspace_for_background_thread(
             .remote_connection_state(cx)
     };
     let on_host = cx.update(|cx| workspaces_on_host(host, cx));
-    let open = on_host.iter().find(|(_, workspace)| {
-        workspace.read_with(cx, |workspace, cx| {
-            PathList::new(&workspace.root_paths(cx)) == path_list
-        })
+    let open = cx.update(|cx| {
+        prefer_connected(
+            on_host
+                .iter()
+                .filter(|(_, workspace)| {
+                    PathList::new(&workspace.read(cx).root_paths(cx)) == path_list
+                })
+                .map(|open| (open, connection_state(&open.1, cx)))
+                .collect(),
+        )
     });
-    if let Some((window, workspace)) = open {
-        match cx.update(|cx| connection_state(workspace, cx)) {
+    if let Some(((window, workspace), state)) = open {
+        match state {
             Some(remote::ConnectionState::Connected) => {}
             None | Some(remote::ConnectionState::Disconnected) => anyhow::bail!(
                 "the project {project:?} is open in Zed, but its connection to {host} is down: \
@@ -1020,6 +1061,18 @@ async fn remote_workspace_for_background_thread(
     Ok((window, workspace))
 }
 
+/// Reopening a project after a failed reconnect adds a workspace with a fresh
+/// connection, and the dead one stays in its window.
+fn prefer_connected<T>(
+    workspaces: Vec<(T, Option<remote::ConnectionState>)>,
+) -> Option<(T, Option<remote::ConnectionState>)> {
+    let connected = workspaces
+        .iter()
+        .position(|(_, state)| *state == Some(remote::ConnectionState::Connected))
+        .unwrap_or(0);
+    workspaces.into_iter().nth(connected)
+}
+
 fn workspaces_on_host(
     host: &str,
     cx: &App,
@@ -1039,19 +1092,20 @@ fn workspaces_on_host(
                 .project()
                 .read(cx)
                 .remote_connection_options(cx)
-                .is_some_and(|options| is_ssh_host(options, host))
+                .and_then(ssh_host)
+                .is_some_and(|ssh_host| ssh_host == host)
         })
         .collect()
 }
 
-/// Compares only the host: a saved connection also has options, such as a
+/// Only the host's name: a saved connection also has options, such as a
 /// timeout, that its name does not tell.
-fn is_ssh_host(options: &RemoteConnectionOptions, host: &str) -> bool {
+fn ssh_host(options: &RemoteConnectionOptions) -> Option<String> {
     match options {
-        RemoteConnectionOptions::Ssh(options) => options.host.to_cow() == host,
+        RemoteConnectionOptions::Ssh(options) => Some(options.host.to_cow().into_owned()),
         #[cfg(test)]
-        RemoteConnectionOptions::Mock(_) => options.display_name() == host,
-        _ => false,
+        RemoteConnectionOptions::Mock(_) => Some(options.display_name()),
+        _ => None,
     }
 }
 
@@ -3844,6 +3898,22 @@ mod tests {
         (window, options)
     }
 
+    #[test]
+    fn test_a_connected_workspace_is_preferred_over_a_dead_one_for_the_same_project() {
+        use remote::ConnectionState::{Connected, Disconnected, Reconnecting};
+        // Reopening a project after a failed reconnect adds a workspace with a
+        // fresh connection; the dead one stays in the window.
+        assert_eq!(
+            prefer_connected(vec![("dead", Some(Disconnected)), ("fresh", Some(Connected))]),
+            Some(("fresh", Some(Connected)))
+        );
+        assert_eq!(
+            prefer_connected(vec![("dead", Some(Disconnected)), ("waiting", Some(Reconnecting))]),
+            Some(("dead", Some(Disconnected)))
+        );
+        assert_eq!(prefer_connected(Vec::<(&str, _)>::new()), None);
+    }
+
     #[gpui::test]
     async fn test_remote_workspace_for_background_thread_finds_open_project(
         cx: &mut TestAppContext,
@@ -3889,6 +3959,18 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.project().read(cx).is_via_remote_server());
         });
+    }
+
+    #[gpui::test]
+    async fn test_host_is_watched_for_thread_requests_once_a_project_opens(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| watch_hosts_for_thread_requests(app_state.clone(), cx));
+        let (_window, options) = open_remote_project_a(None, &app_state, cx, server_cx).await;
+        let host = options.display_name();
+        assert!(cx.read(|cx| host_thread_requests::is_watched(&host, cx)));
     }
 
     #[gpui::test]
