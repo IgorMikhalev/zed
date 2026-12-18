@@ -755,6 +755,9 @@ pub struct ThreadView {
     pub(super) thread_error: Option<ThreadError>,
     seen_host_time: Option<chrono::DateTime<chrono::Utc>>,
     host_time_record: Option<futures::future::Shared<Task<()>>>,
+    host_time_recording: bool,
+    /// The session moved on while a record was running, so one more record follows it.
+    host_time_stale: bool,
     pub thread_error_markdown: Option<Entity<Markdown>>,
     pub token_limit_callout_dismissed: bool,
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
@@ -1062,6 +1065,16 @@ impl ThreadView {
             ) {
                 this.record_host_time(cx);
             }
+            // A turn this view did not prompt, such as one the agent started for a message
+            // from another session, ends without `Stopped`. This view showed it, so it was
+            // not continued elsewhere.
+            if matches!(
+                event,
+                AcpThreadEvent::NewEntry | AcpThreadEvent::EntryUpdated(_)
+            ) && !this.thread.read(cx).has_running_turn()
+            {
+                this.record_host_time(cx);
+            }
             if matches!(
                 event,
                 AcpThreadEvent::ToolAuthorizationRequested(_)
@@ -1320,6 +1333,8 @@ impl ThreadView {
             thread_error: None,
             seen_host_time: None,
             host_time_record: None,
+            host_time_recording: false,
+            host_time_stale: false,
             thread_error_markdown: None,
             token_limit_callout_dismissed: false,
             last_token_limit_telemetry: None,
@@ -2439,23 +2454,39 @@ impl ThreadView {
     }
 
     fn record_host_time(&mut self, cx: &mut Context<Self>) {
+        if self.host_time_recording {
+            self.host_time_stale = true;
+            return;
+        }
         let Some(host_time) = crate::session_discovery::host_updated_at(&self.thread, cx) else {
             return;
         };
+        self.host_time_recording = true;
         let record = cx.spawn(async move |this, cx| {
-            if let Some(updated_at) = host_time.await {
-                this.update(cx, |this, _| this.seen_host_time = Some(updated_at))
-                    .log_err();
-            }
+            let updated_at = host_time.await;
+            this.update(cx, |this, cx| {
+                if let Some(updated_at) = updated_at {
+                    this.seen_host_time = Some(updated_at);
+                }
+                this.host_time_recording = false;
+                if std::mem::take(&mut this.host_time_stale) {
+                    this.record_host_time(cx);
+                }
+            })
+            .log_err();
         });
         self.host_time_record = Some(record.shared());
     }
 
     /// Refuses a send when another machine moved the agent's session on since this view last saw it.
     fn check_host_time(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let record = self.host_time_record.clone();
         cx.spawn(async move |this, cx| {
-            if let Some(record) = record {
+            // A record that ends with the session moved on starts the next one.
+            while let Some(record) = this.update(cx, |this, _| {
+                this.host_time_recording
+                    .then(|| this.host_time_record.clone())
+                    .flatten()
+            })? {
                 record.await;
             }
             let Some(host_time) = this.update(cx, |this, cx| {
